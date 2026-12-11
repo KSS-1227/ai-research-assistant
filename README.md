@@ -104,7 +104,7 @@ A production-grade, full-stack research synthesis platform. Upload academic docu
 | Authentication | Supabase Auth (JWT, email/password) |
 | Database | Supabase (PostgreSQL — `queries` table) |
 | LLM | Google Gemini via `google-genai` |
-| Default model | `gemini-2.5-flash` |
+| Default model | `gemini-3.5-flash-lite` |
 | Embeddings | Google `models/text-embedding-004` (768-dim) |
 | Vector search | FAISS CPU |
 | Document loading | LangChain `PyPDFLoader`, `TextLoader` |
@@ -673,7 +673,7 @@ All values are in `config/settings.py`.
 
 | Parameter | Value |
 |---|---|
-| Default LLM | `gemini-2.5-flash` |
+| Default LLM | `gemini-3.5-flash-lite` |
 | Embedding model | `models/text-embedding-004` |
 | Embedding dimension | 768 |
 | Target LLM calls per query | 1 |

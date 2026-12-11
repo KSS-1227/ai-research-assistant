@@ -18,12 +18,13 @@ class SystemConfig:
     GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "your-gemini-api-key-here")
     # Fallback to OPENAI_API_KEY for backward compatibility if needed
     OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "your-openai-api-key-here")
-    DEFAULT_MODEL = "gemini-2.5-flash"  # Stable, widely-available model
+    DEFAULT_MODEL = "gemini-3.5-flash-lite"  # Current fast, cost-efficient Gemini model
     
     # Real token-based pricing (per 1M tokens) — sourced from Google AI pricing page
     COST_PER_TOKEN = {
         "gemini-2.0-flash":  {"input": 0.00000010,  "output": 0.0000004},
         "gemini-2.5-flash":  {"input": 0.00000015,  "output": 0.0000006},
+        "gemini-3.5-flash-lite": {"input": 0.00000030, "output": 0.0000025},
         "gemini-2.5-pro":    {"input": 0.00000125,  "output": 0.000010},
         "gemini-1.5-pro":    {"input": 0.00000125,  "output": 0.000005},
         "gemini-1.5-flash":  {"input": 0.000000075, "output": 0.0000003},

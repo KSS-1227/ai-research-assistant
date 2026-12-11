@@ -189,7 +189,7 @@ UC-28 (Export Results) extends → UC-27 (View Session History)
 
 ### Gemini API Integration
 - **Use Cases**: UC-5 (embeddings), UC-12 (synthesis)
-- **Model**: gemini-2.5-flash
+- **Model**: gemini-3.5-flash-lite
 - **Purpose**: Generate embeddings and research synthesis
 - **Cost**: ~$0.002 per query
 
