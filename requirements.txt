@@ -12,10 +12,11 @@ google-genai>=1.68.0
 pydantic>=2.7.1
 
 # --- Web UI ---
-streamlit==1.35.0
+streamlit==1.36.0
 
 # --- FastAPI Backend ---
-fastapi>=0.104.0
+# FastAPI 0.116+ currently breaks Logfire instrumentation during app startup.
+fastapi>=0.104.0,<0.116
 uvicorn[standard]>=0.24.0
 python-multipart>=0.0.6
 
@@ -49,7 +50,7 @@ supabase>=2.0.0
 slowapi>=0.1.9
 streamlit-cookies-manager>=0.2.0
 # API request, HTTP client, and manual span instrumentation for observability
-logfire[fastapi,httpx,requests]>=5.0.0
+logfire[fastapi,httpx,requests]==6.2.0
 # Rank-BM25 package (tokeniser & BM25 implementation)
 rank-bm25>=0.2.1
 numpy>=1.26.4,<2.0.0
