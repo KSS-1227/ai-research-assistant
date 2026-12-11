@@ -8,7 +8,6 @@ with Google embeddings for 100% Google ecosystem integration.
 import os
 import tempfile
 import re
-import string
 from typing import List, Dict, Any, Optional
 from pathlib import Path
 import logging
@@ -27,6 +26,11 @@ STOPWORDS = {
     "for", "on", "with", "at", "by", "from", "as", "into", "to",
     "and", "or", "but", "not", "no", "so", "if", "about"
 }
+
+
+def _tokenize_bm25(text: str) -> List[str]:
+    """Normalize corpus and query terms identically for BM25 matching."""
+    return re.findall(r"[a-z0-9]+", text.lower())
 
 # LangChain imports for document processing and vector storage
 from langchain_community.document_loaders import PyPDFLoader, TextLoader
@@ -182,7 +186,7 @@ class DocumentProcessor:
             # Build / update BM25 index alongside FAISS (runs for every document)
             new_texts = [c.page_content for c in chunks]
             self.bm25_corpus.extend(new_texts)
-            tokenised_corpus = [t.lower().split() for t in self.bm25_corpus]
+            tokenised_corpus = [_tokenize_bm25(t) for t in self.bm25_corpus]
             self.bm25_index = BM25Okapi(tokenised_corpus)
 
             if self.document_topic == "unknown topic" and chunks:
@@ -408,16 +412,12 @@ class DocumentProcessor:
             logger.warning("BM25 index not initialised")
             return []
 
-        # Build combined stopword set
-        domain_stops = self._get_domain_stopwords()
-        all_stops = STOPWORDS | domain_stops
-
-        # Filter query tokens (strip punctuation, remove stopwords, drop single chars)
+        # Keep corpus and query tokenization aligned. In particular, retain
+        # meaningful short/numeric terms such as "AI" and "4" and don't remove
+        # query terms merely because they are frequent in this small document.
         tokens = [
-            t.strip(string.punctuation)
-            for t in query.lower().split()
-            if t.strip(string.punctuation) not in all_stops
-            and len(t.strip(string.punctuation)) > 1
+            token for token in _tokenize_bm25(query)
+            if token not in STOPWORDS
         ]
 
         if not tokens:
