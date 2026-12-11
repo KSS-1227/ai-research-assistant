@@ -603,7 +603,7 @@ Copy `env_template.txt` to `.env` and fill in the values below. The template fil
 | `API_BASE_URL` | No | FastAPI base URL (default: `http://localhost:8000`) |
 | `API_HOST` | No | FastAPI bind host (default: `0.0.0.0`) |
 | `API_PORT` | No | FastAPI port (default: `8000`) |
-| `LOGFIRE_TOKEN` | No locally; yes on Render | Pydantic Logfire project write token |
+| `LOGFIRE_TOKEN` | No locally; yes on Render | Pydantic Logfire write token or project API key with Send telemetry permission |
 | `LOGFIRE_ENVIRONMENT` | No | Telemetry environment label (default: `development`) |
 | `FIRECRAWL_API_KEY` | No | Enables supplementary web search |
 
@@ -616,11 +616,17 @@ Copy `env_template.txt` to `.env` and fill in the values below. The template fil
 The FastAPI service sends request traces and application spans to Pydantic Logfire when `LOGFIRE_TOKEN` is set. Traces include FastAPI requests, outbound HTTP calls, and the RAG stages (local retrieval, scope check, web retrieval, synthesis, and fusion). Question text and authentication tokens are excluded from the explicit ask-request events.
 
 1. Create or open a project in [Pydantic Logfire](https://logfire.pydantic.dev/).
-2. Create a project write token under **Project settings → Write tokens**.
-3. Set it as `LOGFIRE_TOKEN` in the API service environment. Set `LOGFIRE_ENVIRONMENT` to `production` on Render.
-4. Ask a question, then inspect the `research-assistant-api` service in Logfire Live view.
+2. Create a [project API key](https://pydantic.dev/docs/logfire/manage/use-api-keys/) scoped to this project and select **Send telemetry**. A [project write token](https://pydantic.dev/docs/logfire/manage/create-write-tokens/) also works. The app does not need read-only or project-management permissions.
+3. Set the key as `LOGFIRE_TOKEN` in the FastAPI API service environment. For local development, put it in `.env`. Set `LOGFIRE_ENVIRONMENT` to `production` on Render.
+4. Upload a document, process it, and ask a question. Inspect the `research-assistant-api` service in Logfire Live view for `/upload`, `/process`, and `/ask` traces.
+
+The Live view below shows the API health check, document upload and processing, and question request traces:
+
+![Pydantic Logfire Live view showing research assistant API request traces](assets/logfire-live-view.png)
 
 Without a token, local development continues without exporting telemetry. FastAPI and HTTP client instrumentation remains installed; Logfire exports only when credentials are configured.
+
+Sign-in is handled directly by Supabase in the Streamlit service, so it does not appear as a FastAPI request trace. Document upload, processing, and question requests go through FastAPI and appear in this project's traces.
 
 ---
 
