@@ -314,7 +314,11 @@ def smart_rag_answer(
     has_documents: bool = True,
     local_threshold: float = LOCAL_CONFIDENCE_THRESHOLD,
 ) -> SmartRagResult:
-    span_context = logfire.span("smart_rag_answer", question=question, has_documents=has_documents) if _logfire_available else nullcontext()
+    span_context = logfire.span(
+        "smart_rag_answer",
+        question_length=len(question),
+        has_documents=has_documents,
+    ) if _logfire_available else nullcontext()
     
     with span_context:
         retrieve_span = logfire.span("retrieve_local") if _logfire_available else nullcontext()

@@ -16,6 +16,12 @@ import logging
 import uuid
 import secrets
 import html
+from dotenv import load_dotenv
+
+# Load local configuration before importing modules that read environment
+# variables at import time. Render supplies these through its environment.
+load_dotenv()
+
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
@@ -38,7 +44,6 @@ from fastapi import FastAPI, File, UploadFile, HTTPException, Depends, Backgroun
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel, Field
-from dotenv import load_dotenv
 
 try:
     from supabase import create_client, Client as SupabaseClient
@@ -71,14 +76,25 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-load_dotenv()
-
-# Logfire observability — optional, only if token is set AND logfire is installed
-if _logfire_available and os.getenv("LOGFIRE_TOKEN"):
-    logfire.configure(
-        service_name="research-assistant-api",
-        service_version="1.0.0",
-    )
+# Logfire remains optional for local use, and exports telemetry when a write
+# token is configured. Instrumentation itself is enabled for local tracing too.
+_logfire_configured = False
+if _logfire_available:
+    try:
+        logfire.configure(
+            service_name=os.getenv("LOGFIRE_SERVICE_NAME", "research-assistant-api"),
+            service_version=os.getenv("LOGFIRE_SERVICE_VERSION", "1.0.0"),
+            environment=os.getenv("LOGFIRE_ENVIRONMENT", "development"),
+            send_to_logfire="if-token-present",
+        )
+        _logfire_configured = True
+        logger.info(
+            "Logfire configured | export=%s | environment=%s",
+            bool(os.getenv("LOGFIRE_TOKEN")),
+            os.getenv("LOGFIRE_ENVIRONMENT", "development"),
+        )
+    except Exception:
+        logger.exception("Logfire configuration failed; continuing without telemetry")
 
 # Supabase client — optional, only initialised when env vars are present
 SUPABASE_URL = os.getenv("SUPABASE_URL", "")
@@ -321,9 +337,13 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-if _logfire_available and os.getenv("LOGFIRE_TOKEN"):
-    logfire.instrument_fastapi(app)
-    logfire.instrument_httpx()
+if _logfire_configured:
+    try:
+        logfire.instrument_fastapi(app)
+        logfire.instrument_httpx()
+        logfire.instrument_requests()
+    except Exception:
+        logger.exception("Logfire instrumentation failed; continuing without telemetry")
 
 # Rate limiter setup
 limiter = Limiter(key_func=get_remote_address)
@@ -684,10 +704,12 @@ async def ask_question(
         )
 
     # Scrub token from logs
-    safe_req = req.dict()
-    safe_req["user_token"] = "[REDACTED]"
-    if _logfire_available:
-        logfire.info("ask_request", **safe_req)
+    if _logfire_configured:
+        logfire.info(
+            "ask_request",
+            question_length=len(req.question),
+            session_id=req.session_id,
+        )
 
     session = sm.get_session(req.session_id)
 

@@ -24,3 +24,11 @@ SUPABASE_SERVICE_KEY=your-supabase-service-role-key-here
 API_BASE_URL=http://localhost:8000
 API_HOST=0.0.0.0
 API_PORT=8000
+
+# ── Monitoring (optional locally; required by the Render Blueprint) ────────
+# Create a Pydantic Logfire project and use its project write token.
+LOGFIRE_TOKEN=
+LOGFIRE_ENVIRONMENT=development
+
+# ── Web research (optional) ───────────────────────────────────────────────
+FIRECRAWL_API_KEY=

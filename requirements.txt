@@ -48,6 +48,8 @@ supabase>=2.0.0
 
 slowapi>=0.1.9
 streamlit-cookies-manager>=0.2.0
+# API request, HTTP client, and manual span instrumentation for observability
+logfire[fastapi,httpx,requests]>=5.0.0
 # Rank-BM25 package (tokeniser & BM25 implementation)
 rank-bm25>=0.2.1
 numpy>=1.26.4,<2.0.0

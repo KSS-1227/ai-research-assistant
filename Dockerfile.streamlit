@@ -1,0 +1,15 @@
+FROM python:3.11-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential curl \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY . .
+
+EXPOSE 10000
+HEALTHCHECK CMD sh -c 'curl --fail http://localhost:${PORT:-8501}/_stcore/health || exit 1'
+
+CMD ["sh", "-c", "export API_BASE_URL=\"${API_BASE_URL:-http://${API_HOSTPORT:-localhost:8000}}\"; exec python -m streamlit run streamlit_app.py --server.address 0.0.0.0 --server.port ${PORT:-8501} --server.headless true"]

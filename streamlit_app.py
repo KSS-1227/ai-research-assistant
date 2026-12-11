@@ -46,7 +46,10 @@ cookies = EncryptedCookieManager(
 if not cookies.ready():
     st.stop()
 
-API_BASE_URL = os.getenv("API_BASE_URL", "http://localhost:8000")
+API_HOSTPORT = os.getenv("API_HOSTPORT", "")
+API_BASE_URL = os.getenv("API_BASE_URL") or (
+    f"http://{API_HOSTPORT}" if API_HOSTPORT else "http://localhost:8000"
+)
 API_TIMEOUT = 300
 
 SUPABASE_URL = os.getenv("SUPABASE_URL", "")

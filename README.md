@@ -603,8 +603,36 @@ Copy `env_template.txt` to `.env` and fill in the values below. The template fil
 | `API_BASE_URL` | No | FastAPI base URL (default: `http://localhost:8000`) |
 | `API_HOST` | No | FastAPI bind host (default: `0.0.0.0`) |
 | `API_PORT` | No | FastAPI port (default: `8000`) |
+| `LOGFIRE_TOKEN` | No locally; yes on Render | Pydantic Logfire project write token |
+| `LOGFIRE_ENVIRONMENT` | No | Telemetry environment label (default: `development`) |
+| `FIRECRAWL_API_KEY` | No | Enables supplementary web search |
 
 > The Supabase service key is used exclusively in `fastapi_app.py` to verify JWTs and write to the `queries` table. It is never loaded in `streamlit_app.py`.
+
+---
+
+## Logfire Monitoring
+
+The FastAPI service sends request traces and application spans to Pydantic Logfire when `LOGFIRE_TOKEN` is set. Traces include FastAPI requests, outbound HTTP calls, and the RAG stages (local retrieval, scope check, web retrieval, synthesis, and fusion). Question text and authentication tokens are excluded from the explicit ask-request events.
+
+1. Create or open a project in [Pydantic Logfire](https://logfire.pydantic.dev/).
+2. Create a project write token under **Project settings → Write tokens**.
+3. Set it as `LOGFIRE_TOKEN` in the API service environment. Set `LOGFIRE_ENVIRONMENT` to `production` on Render.
+4. Ask a question, then inspect the `research-assistant-api` service in Logfire Live view.
+
+Without a token, local development continues without exporting telemetry. FastAPI and HTTP client instrumentation remains installed; Logfire exports only when credentials are configured.
+
+---
+
+## Deploy to Render
+
+The root [render.yaml](render.yaml) Blueprint defines two web services: a FastAPI API and a Streamlit UI. The UI connects to the API over Render's private network. The API binds to Render's injected `PORT`, and both services define health checks.
+
+1. Push this repository to GitHub and create a new Blueprint in Render from the repository's root `render.yaml`.
+2. Provide the prompted secrets: `GEMINI_API_KEY`, `LOGFIRE_TOKEN`, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_KEY`, and `FIRECRAWL_API_KEY`. Render generates `COOKIE_SECRET` for the UI.
+3. After both services are live, open the Streamlit service URL. Make a question request and confirm traces appear in Logfire Live view with the `production` environment.
+
+The Blueprint uses Render's free web service plan for a no-cost demo. Free services can sleep when idle, and this app keeps uploaded files, indexes, and sessions in memory, so a restart, sleep cycle, or redeploy clears the current research session. Keep one API instance because sessions are held in process memory.
 
 ---
 
@@ -626,26 +654,22 @@ Copy `env_template.txt` to `.env` and fill in the values below. The template fil
 
 ## Docker
 
-### Build
+### Build the API and UI images
 
 ```bash
-docker build -t research-assistant:latest .
+docker build -f Dockerfile -t research-assistant-api:latest .
+docker build -f Dockerfile.streamlit -t research-assistant-ui:latest .
 ```
 
-### Run
+### Run locally
 
 ```bash
-docker run -d \
-  -p 8501:8501 \
-  -p 8000:8000 \
-  -e GEMINI_API_KEY=<your-key> \
-  -e SUPABASE_URL=<your-url> \
-  -e SUPABASE_ANON_KEY=<your-anon-key> \
-  -e SUPABASE_SERVICE_KEY=<your-service-key> \
-  research-assistant:latest
+docker run --rm -p 8000:8000 --env-file .env -e PORT=8000 research-assistant-api:latest
+docker run --rm -p 8501:8501 --env-file .env -e PORT=8501 \
+  -e API_BASE_URL=http://host.docker.internal:8000 research-assistant-ui:latest
 ```
 
-`entrypoint.sh` starts FastAPI first, waits for `/health` to return 200, then starts Streamlit. Both services run in the same container. If either process exits, the container shuts down cleanly.
+The two containers mirror the Render setup. On Linux Docker hosts, use the host gateway address supported by your Docker configuration in place of `host.docker.internal`.
 
 ---
 

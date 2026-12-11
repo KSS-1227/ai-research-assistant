@@ -1,0 +1,41 @@
+services:
+  - type: web
+    name: research-assistant-api
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    envVars:
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: LOGFIRE_TOKEN
+        sync: false
+      - key: LOGFIRE_ENVIRONMENT
+        value: production
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_KEY
+        sync: false
+      - key: FIRECRAWL_API_KEY
+        sync: false
+
+  - type: web
+    name: research-assistant-ui
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile.streamlit
+    dockerContext: .
+    healthCheckPath: /_stcore/health
+    envVars:
+      - key: API_HOSTPORT
+        fromService:
+          type: web
+          name: research-assistant-api
+          property: hostport
+      - key: COOKIE_SECRET
+        generateValue: true
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_ANON_KEY
+        sync: false

@@ -15,11 +15,11 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Copy all project files
 COPY . .
 
-# Expose FastAPI port only
-EXPOSE 8000
+# Render supplies PORT at runtime (defaults to 8000 for local Docker runs).
+EXPOSE 10000
 
 # Health check
-HEALTHCHECK CMD curl --fail http://localhost:8000/health || exit 1
+HEALTHCHECK CMD sh -c 'curl --fail http://localhost:${PORT:-8000}/health || exit 1'
 
 # Run FastAPI directly — no entrypoint script needed
-CMD ["python", "-m", "uvicorn", "fastapi_app:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+CMD ["sh", "-c", "exec python -m uvicorn fastapi_app:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1"]
