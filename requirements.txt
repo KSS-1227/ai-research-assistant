@@ -25,6 +25,8 @@ requests>=2.31.0
 
 # --- Data Handling ---
 pandas>=2.2.2
+# Required by Streamlit's v1 custom components, including streamlit-cookies-manager.
+pyarrow>=14.0.1
 
 # --- Environment Variables ---
 python-dotenv>=1.0.1
