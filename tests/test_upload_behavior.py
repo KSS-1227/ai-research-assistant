@@ -1,15 +1,21 @@
 import os, glob, tempfile
+from types import SimpleNamespace
 os.environ.setdefault("GEMINI_API_KEY", "dummy-key")
 
 import pytest
 from fastapi.testclient import TestClient
-from fastapi_app import app, get_session_manager
+from fastapi_app import app, get_current_user, get_session_manager
 
 
 @pytest.fixture
 def client():
     app.state.limiter.enabled = False   # slowapi: avoid 5/min limit in tests
-    return TestClient(app)
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id="test-user")
+    try:
+        with TestClient(app) as test_client:
+            yield test_client
+    finally:
+        app.dependency_overrides.pop(get_current_user, None)
 
 
 def sessions():

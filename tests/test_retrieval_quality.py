@@ -273,21 +273,32 @@ class TestRetrievalDebugLogging:
             faiss_results = processor.search_documents(query, k=10)
             reranked = rerank_chunks(query, faiss_results, top_n=10)
             
-            four_types_rank = None
-            healthcare_rank = None
+            four_types_ranks = []
+            healthcare_only_ranks = []
             
             for i, chunk in enumerate(reranked, 1):
-                if all(t in chunk['content'] for t in ["Reactive AI", "Limited Memory AI"]):
-                    four_types_rank = i
-                if "Healthcare" in chunk['content'] and "diagnostic" in chunk['content']:
-                    healthcare_rank = i
+                content = chunk['content']
+                has_four_types = all(
+                    t in content for t in [
+                        "Reactive AI", "Limited Memory AI",
+                        "Theory-of-Mind AI", "Self-Aware AI",
+                    ]
+                )
+                if has_four_types:
+                    four_types_ranks.append(i)
+                if (
+                    "Healthcare" in content and "diagnostic" in content
+                    and not has_four_types
+                ):
+                    healthcare_only_ranks.append(i)
             
-            logger.info(f"\n4-types chunk rank: {four_types_rank}")
-            logger.info(f"Healthcare chunk rank: {healthcare_rank}")
+            logger.info(f"\n4-types chunk ranks: {four_types_ranks}")
+            logger.info(f"Healthcare-only chunk ranks: {healthcare_only_ranks}")
             
-            if four_types_rank and healthcare_rank:
-                assert four_types_rank < healthcare_rank, \
-                    f"4-types (rank {four_types_rank}) should outrank healthcare (rank {healthcare_rank})"
+            assert four_types_ranks, "The four-types chunk should be retrieved"
+            if healthcare_only_ranks:
+                assert min(four_types_ranks) < min(healthcare_only_ranks), \
+                    "A healthcare-only chunk should not outrank the four-types chunk"
             
         finally:
             Path(temp_path).unlink()
@@ -301,8 +312,9 @@ class TestSynthesisCompletenessCheck:
     """Test that synthesis detects and reports incomplete answers for count-specified queries."""
 
     def test_completeness_check_for_count_query(self):
-        """Verify synthesis checks for 'X items' when query specifies a count."""
+        """Verify the production completeness assessment flags too few findings."""
         from core.models import ResearchSynthesis
+        from agents.synthesis_agent import SynthesisAgent
         
         partial_synthesis = ResearchSynthesis(
             research_question="what are 4 types of AI",
@@ -323,27 +335,11 @@ class TestSynthesisCompletenessCheck:
             practical_implications=[],
         )
         
-        question = partial_synthesis.research_question.lower()
-        
-        import re
-        count_match = re.search(r'(\d+)\s+(?:types|kinds|categories|reasons|steps|ways)', question)
-        
-        if count_match:
-            expected_count = int(count_match.group(1))
-            actual_count = len(partial_synthesis.key_findings)
-            
-            logger.info(f"\nCompleteness Check:")
-            logger.info(f"  Question: '{partial_synthesis.research_question}'")
-            logger.info(f"  Expected items: {expected_count}")
-            logger.info(f"  Found items: {actual_count}")
-            
-            if actual_count < expected_count:
-                logger.warning(
-                    f"  ⚠️ INCOMPLETE: Found {actual_count} of {expected_count} items"
-                )
-                assert False, f"Synthesis incomplete: found {actual_count} of {expected_count} items"
-            else:
-                logger.info(f"  ✓ Complete: Found all {expected_count} items")
+        agent = object.__new__(SynthesisAgent)
+        completeness = agent._assess_completeness(partial_synthesis)
+
+        assert completeness["detailed_scores"]["key_findings"] is False
+        assert completeness["detailed_scores"]["sufficient_confidence"] is False
 
     def test_completeness_check_integration(self):
         """Test completeness check in full synthesis pipeline."""

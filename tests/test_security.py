@@ -148,16 +148,18 @@ class TestUploadDuplicateFilenameBehavior:
 
 
 class TestStreamlitCookieSecretBehavior:
-    """Test 5: Streamlit with COOKIE_SECRET unset -> shows error"""
+    """Test 5: Cookies remain optional when their configuration is unavailable."""
     
     def test_cookie_secret_check_exists(self):
         """Verify COOKIE_SECRET check exists in streamlit_app.py"""
         with open("streamlit_app.py", "r", encoding="utf-8") as f:
             content = f.read()
-            assert "COOKIE_SECRET = os.getenv(\"COOKIE_SECRET\")" in content
-            assert "if not COOKIE_SECRET:" in content
-            assert "st.error" in content
-            assert "st.stop()" in content
+            assert 'COOKIE_SECRET = _runtime_setting("COOKIE_SECRET")' in content
+            assert 'if _cookie_init_error:' in content
+            assert 'logger.exception("Cookie component unavailable; %s: %s"' in content
+            assert 'st.warning(' in content
+            assert 'st.stop(' not in content
+            assert 'def get(self, name: str, default: str = "") -> str:' in content
     
     def test_no_hardcoded_default(self):
         """Verify no hardcoded default for COOKIE_SECRET"""
@@ -166,18 +168,12 @@ class TestStreamlitCookieSecretBehavior:
             # Should NOT have the old pattern with default
             assert 'os.getenv("COOKIE_SECRET", "research-assistant-cookie-secret-key")' not in content
     
-    def test_streamlit_app_test_simulation(self):
-        """Simulate Streamlit app behavior with missing COOKIE_SECRET"""
-        test_code = 'import streamlit as st\nimport os\n\nst.set_page_config(page_title="Test", page_icon="T")\n\nCOOKIE_SECRET = os.getenv("COOKIE_SECRET")\nif not COOKIE_SECRET:\n    st.error("COOKIE_SECRET not set")\n    st.stop()\n\nst.write("Success")\n'
-        
-        with tempfile.NamedTemporaryFile(mode='w', suffix='.py', delete=False, encoding='utf-8') as f:
-            f.write(test_code)
-            temp_file = f.name
-        
-        try:
-            assert os.path.exists(temp_file)
-        finally:
-            os.unlink(temp_file)
+    def test_pkce_verifier_is_not_stored_in_cookie_or_session_state(self):
+        """OAuth verifier persistence belongs to the API store, not browser state."""
+        with open("streamlit_app.py", "r", encoding="utf-8") as f:
+            content = f.read()
+        assert "oauth_code_verifier" not in content
+        assert "_oauth_cookie_restore_attempts" not in content
 
 
 class TestSecurityConstantsAndFunctions:
