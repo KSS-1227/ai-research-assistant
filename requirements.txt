@@ -50,7 +50,7 @@ pytest>=8.0.0
 supabase>=2.0.0
 
 slowapi>=0.1.9
-extra-streamlit-components==0.1.81
+extra-streamlit-components==0.1.71
 cryptography>=42.0.0
 # API request, HTTP client, and manual span instrumentation for observability
 logfire[fastapi,httpx,requests]==6.2.0
