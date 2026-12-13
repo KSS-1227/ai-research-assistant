@@ -599,7 +599,7 @@ Copy `env_template.txt` to `.env` and fill in the values below. The template fil
 | `GEMINI_API_KEY` | Yes | Google AI Studio API key for LLM and embeddings |
 | `SUPABASE_URL` | For auth | Your Supabase project URL |
 | `SUPABASE_ANON_KEY` | For auth | Public anon key — safe for frontend use |
-| `SUPABASE_SERVICE_KEY` | For history | Service role key — **server-side only**, never in UI |
+| `SUPABASE_SERVICE_KEY` | For history and OAuth PKCE | Service role key — **server-side only**, never in UI |
 | `OAUTH_STATE_API_KEY` | For Google OAuth | Shared secret between the API and UI, used to protect short-lived PKCE state storage |
 | `API_BASE_URL` | No | FastAPI base URL (default: `http://localhost:8000`) |
 | `API_HOST` | No | FastAPI bind host (default: `0.0.0.0`) |
@@ -646,7 +646,7 @@ The Blueprint uses Render's free web service plan for a no-cost demo. Free servi
 
 ## Supabase Setup
 
-1. Create a project at https://supabase.com
+1. Create a project at [Supabase](https://supabase.com).
 2. Create a `queries` table in your Supabase database with the following columns:
    - `id` — uuid, primary key
    - `user_id` — uuid, references `auth.users`
@@ -656,11 +656,53 @@ The Blueprint uses Render's free web service plan for a no-cost demo. Free servi
    - `processing_time_seconds` — float
    - `created_at` — timestamptz, default `now()`
 3. Enable Row Level Security on the `queries` table so users can only read their own rows
-4. Copy the Project URL, anon key, and service role key from Settings → API into your `.env`
+4. Copy the Project URL, anon key, and service role key from **Settings → API** into the matching environment settings. Keep the service role key in the FastAPI service only.
 
-To enable Google sign-in, configure the Google provider in Supabase Auth and authorize the Supabase callback URL in your Google OAuth client. Add the local and production Streamlit URLs to Supabase Auth's redirect allow-list. Set `OAUTH_REDIRECT_URL` for each app environment; Render defaults to the UI service's public URL.
+### Google OAuth and PKCE
 
-The Streamlit app returns to Supabase through the PKCE OAuth flow. The verifier is held for ten minutes in `oauth_pkce_states` by the FastAPI service and consumed once on callback, so it does not depend on browser cookies or Streamlit session state. Set `OAUTH_REDIRECT_URL` in Streamlit Cloud secrets to that app's public URL; Render uses its public UI URL by default. The matching callback URL (including the appended state query) must be allowed in Supabase Auth redirect URLs; use a wildcard such as `https://your-app.streamlit.app/**` and `http://localhost:8501/**`. Set the same `OAUTH_STATE_API_KEY` in the UI and API deployments. Document upload, processing, question, and session endpoints require the signed-in user's Bearer JWT, and each in-memory research session is bound to the user who created it.
+The PKCE verifier is kept server-side in `oauth_pkce_states` for up to ten minutes and consumed once by the callback. The flow does not store the verifier in browser cookies or Streamlit session state. Cookies are optional and are used only to remember an authenticated session.
+
+1. In Supabase **Authentication → Providers**, enable Google and enter the Google OAuth client ID and secret.
+2. In Google Cloud Console, set the authorized redirect URI to Supabase's callback URL: `https://<project-ref>.supabase.co/auth/v1/callback`. For this deployment, the project ref is `wmlfqlbbadcjvivmabwi`.
+3. In Supabase **Authentication → URL Configuration**, allow the UI callback URLs. The OAuth flow appends a `state` query parameter, so use wildcard entries such as:
+
+   ```text
+   https://reasearchassistant.streamlit.app/**
+   http://localhost:8501/**
+   ```
+
+   If you use a different hosted UI URL, add that URL with `/**` too. Set `OAUTH_REDIRECT_URL` to the UI base URL, for example `https://reasearchassistant.streamlit.app/` or `http://localhost:8501/`.
+
+4. Create the short-lived PKCE state table in the Supabase SQL Editor:
+
+   ```sql
+   create table if not exists public.oauth_pkce_states (
+       state text primary key check (state ~ '^[A-Za-z0-9_-]{43}$'),
+       code_verifier text not null check (code_verifier ~ '^[A-Za-z0-9._~-]{43,128}$'),
+       created_at timestamptz not null default now()
+   );
+
+   create index if not exists oauth_pkce_states_created_at_idx
+       on public.oauth_pkce_states (created_at);
+
+   alter table public.oauth_pkce_states enable row level security;
+   revoke all on table public.oauth_pkce_states from anon, authenticated;
+   grant all on table public.oauth_pkce_states to service_role;
+   ```
+
+5. Generate a long random shared secret for `OAUTH_STATE_API_KEY` (for example, run `python -c "import secrets; print(secrets.token_urlsafe(48))"`). Set the exact same value on the FastAPI API and Streamlit UI. In Streamlit Cloud **Settings → Secrets**, use TOML syntax:
+
+   ```toml
+   OAUTH_STATE_API_KEY = "paste-the-generated-value-here"
+   SUPABASE_URL = "https://<project-ref>.supabase.co"
+   SUPABASE_ANON_KEY = "your-supabase-anon-key"
+   OAUTH_REDIRECT_URL = "https://reasearchassistant.streamlit.app/"
+   API_BASE_URL = "https://reasearchassistant.onrender.com"
+   ```
+
+   In Render, add `OAUTH_STATE_API_KEY` to both services as an environment variable. Do not put `SUPABASE_SERVICE_KEY` in Streamlit Cloud secrets or the UI service.
+
+Document upload, processing, question, and session endpoints require the signed-in user's Bearer JWT. Each in-memory research session is bound to the user who created it.
 
 ---
 
