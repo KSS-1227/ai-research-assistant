@@ -30,25 +30,96 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-from streamlit_cookies_manager import EncryptedCookieManager
+from cryptography.fernet import Fernet, InvalidToken
 
 # ── Cookie Manager ────────────────────────────────────────────────────────
-# Task 3: Require COOKIE_SECRET to be set; fail with clear message if missing
-COOKIE_SECRET = os.getenv("COOKIE_SECRET")
-if not COOKIE_SECRET:
-    st.error(
-        "❌ COOKIE_SECRET environment variable is not set. "
-        "Please set it before running the app. "
-        "Generate one with: python -c \"import secrets; print(secrets.token_urlsafe(32))\""
-    )
-    st.stop()
+# Instantiate once at script scope. If the browser component is unavailable,
+# the app continues with Streamlit session state (persistence lasts for the tab).
+COOKIE_SECRET = os.getenv("COOKIE_SECRET", "")
+COOKIE_PREFIX = "research_assistant_"
+_cookie_manager = None
+_cookie_init_error = None
+try:
+    import extra_streamlit_components as stx
 
-cookies = EncryptedCookieManager(
-    prefix="research_assistant_",
-    password=COOKIE_SECRET
-)
-if not cookies.ready():
-    st.stop()
+    _cookie_manager = stx.CookieManager(key="research_assistant_cookie_manager")
+except Exception as exc:
+    _cookie_init_error = exc
+    logger.warning("Cookie component unavailable; using session-only auth state: %s", exc)
+
+
+class CookieStore:
+    """Keep cookie values encrypted in the browser; fall back to session state."""
+
+    def __init__(self, manager, password: str, prefix: str):
+        self.manager = manager
+        self.prefix = prefix
+        self._write_index = 0
+        self.fernet = None
+        if password:
+            key = base64.urlsafe_b64encode(hashlib.sha256(password.encode("utf-8")).digest())
+            self.fernet = Fernet(key)
+        if not self.fernet:
+            self.manager = None
+            logger.warning("COOKIE_SECRET is unset; using session-only auth state")
+
+    @staticmethod
+    def _state_key(name: str) -> str:
+        return f"_auth_cookie_{name}"
+
+    def get(self, name: str, default: str = "") -> str:
+        if self.manager and self.fernet:
+            try:
+                encrypted = self.manager.get(f"{self.prefix}{name}")
+                if encrypted:
+                    return self.fernet.decrypt(encrypted.encode("ascii")).decode("utf-8")
+            except InvalidToken:
+                logger.info("Ignoring an invalid or expired auth cookie: %s", name)
+            except Exception as exc:
+                logger.warning("Cookie read failed; using session state: %s", exc)
+                self.manager = None
+        return st.session_state.get(self._state_key(name), default)
+
+    def __setitem__(self, name: str, value: str) -> None:
+        value = value or ""
+        st.session_state[self._state_key(name)] = value
+        if not self.manager or not self.fernet:
+            return
+        try:
+            self._write_index += 1
+            encrypted = self.fernet.encrypt(value.encode("utf-8")).decode("ascii")
+            secure_cookie = (
+                bool(os.getenv("RENDER_EXTERNAL_URL"))
+                or "streamlit.app" in os.getenv("OAUTH_REDIRECT_URL", "")
+            )
+            self.manager.set(
+                f"{self.prefix}{name}",
+                encrypted,
+                key=f"research_assistant_cookie_set_{self._write_index}",
+                max_age=60 * 60 * 24 * 30,
+                secure=secure_cookie,
+                same_site="lax",
+            )
+        except Exception as exc:
+            logger.warning("Cookie write failed; using session state: %s", exc)
+            self.manager = None
+
+    def save(self) -> None:
+        # extra-streamlit-components emits cookie updates when set() is called.
+        return
+
+
+cookies = CookieStore(_cookie_manager, COOKIE_SECRET, COOKIE_PREFIX)
+if _cookie_init_error:
+    st.warning(
+        "Browser cookie storage is unavailable. The app will still work, but "
+        "signing in may not persist after this tab is closed."
+    )
+elif not cookies.manager:
+    st.warning(
+        "COOKIE_SECRET is not set. The app will still work, but signing in may "
+        "not persist after this tab is closed."
+    )
 
 API_HOSTPORT = os.getenv("API_HOSTPORT", "")
 API_BASE_URL = os.getenv("API_BASE_URL") or (
@@ -326,7 +397,14 @@ def handle_oauth_callback():
 
     verifier = cookies.get("oauth_code_verifier", "")
     if not verifier:
+        if cookies.manager:
+            attempts = st.session_state.get("_oauth_cookie_restore_attempts", 0)
+            if attempts < 2:
+                st.session_state["_oauth_cookie_restore_attempts"] = attempts + 1
+                st.info("Restoring your Google sign-in state from the browser...")
+                return
         st.query_params.clear()
+        st.session_state.pop("_oauth_cookie_restore_attempts", None)
         st.error("Sign-in could not be completed because its security verifier expired. Please try again.")
         return
 
@@ -337,6 +415,7 @@ def handle_oauth_callback():
                 payload={"auth_code": code, "code_verifier": verifier},
             )
         _save_auth_session(session)
+        st.session_state.pop("_oauth_cookie_restore_attempts", None)
         st.query_params.clear()
         st.rerun()
     except Exception as exc:

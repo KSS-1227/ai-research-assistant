@@ -25,7 +25,7 @@ requests>=2.31.0
 
 # --- Data Handling ---
 pandas>=2.2.2
-# Required by Streamlit's v1 custom components, including streamlit-cookies-manager.
+# Required by Streamlit's v1 custom components.
 pyarrow>=14.0.1
 
 # --- Environment Variables ---
@@ -50,7 +50,8 @@ pytest>=8.0.0
 supabase>=2.0.0
 
 slowapi>=0.1.9
-streamlit-cookies-manager>=0.2.0
+extra-streamlit-components==0.1.81
+cryptography>=42.0.0
 # API request, HTTP client, and manual span instrumentation for observability
 logfire[fastapi,httpx,requests]==6.2.0
 # Rank-BM25 package (tokeniser & BM25 implementation)
