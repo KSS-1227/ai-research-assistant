@@ -102,7 +102,7 @@ class TestUploadSizeLimitBehavior:
             
             # Find positions
             validation_pos = upload_section.find("if len(files) > MAX_FILES_PER_UPLOAD:")
-            session_creation_pos = upload_section.find("session = sm.create_session()")
+            session_creation_pos = upload_section.find("session = sm.create_session(str(current_user.id))")
             
             # Validation should come before session creation
             assert validation_pos > 0

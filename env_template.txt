@@ -17,6 +17,9 @@ SUPABASE_URL=https://your-project-id.supabase.co
 # Anon/public key — safe to use client-side (row-level security enforced)
 SUPABASE_ANON_KEY=your-supabase-anon-key-here
 
+# Redirect URL for Supabase OAuth callback (local default; Render can use its public UI URL)
+OAUTH_REDIRECT_URL=http://localhost:8501/
+
 # Service role key — ONLY used server-side in fastapi_app.py, NEVER in Streamlit
 SUPABASE_SERVICE_KEY=your-supabase-service-role-key-here
 

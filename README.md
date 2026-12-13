@@ -17,7 +17,7 @@ A production-grade, full-stack research synthesis platform. Upload academic docu
 
 | What it does | How |
 |---|---|
-| Authenticates users | Supabase Auth (JWT, email/password) |
+| Authenticates users | Supabase Auth (email/password and Google OAuth) |
 | Accepts PDF, TXT, Markdown documents | FastAPI `/upload` endpoint, temp file storage |
 | Builds a searchable vector index | FAISS + Google `text-embedding-004` |
 | Retrieves relevant document chunks | Deterministic dynamic-k FAISS search + re-ranking |
@@ -36,7 +36,7 @@ A production-grade, full-stack research synthesis platform. Upload academic docu
 │  streamlit_app.py                                               │
 │                                                                 │
 │  Auth Gate (Supabase anon key)                                  │
-│  ├── Login / Sign Up page (JWT stored in session_state)         │
+│  ├── Email/password + Google OAuth (Supabase JWT)               │
 │  └── Authenticated app                                          │
 │       ├── Step 1 — Upload                                       │
 │       ├── Step 2 — Process                                      │
@@ -52,16 +52,16 @@ A production-grade, full-stack research synthesis platform. Upload academic docu
 │  In-memory SessionManager (per-user coordinator instances)      │
 │  Supabase service-key client (server-side only)                 │
 │                                                                 │
-│  POST   /upload              Create session, save temp files    │
-│  POST   /process             Chunk → embed → FAISS index        │
-│  POST   /ask                 Run 4-agent pipeline, save to DB   │
-│  GET    /suggested-questions FAISS search → question templates  │
+│  POST   /upload              JWT check, create owned session    │
+│  POST   /process             JWT + ownership → index            │
+│  POST   /ask                 JWT + ownership → research         │
+│  GET    /suggested-questions JWT + ownership → suggestions      │
 │  GET    /history             JWT-verified query history         │
-│  GET    /documents           List uploaded documents per session│
-│  DELETE /documents/{id}      Delete specific document           │
+│  GET    /documents           JWT + ownership → documents        │
+│  DELETE /documents/{id}      JWT + ownership → delete           │
 │  GET    /health              Liveness check                     │
 │  GET    /status              Active sessions + system stats     │
-│  DELETE /reset               Destroy session + clean up files   │
+│  DELETE /reset               JWT + ownership → clean up         │
 └────────────────────┬────────────────────────────────────────────┘
                      │
                      ▼
@@ -101,7 +101,7 @@ A production-grade, full-stack research synthesis platform. Upload academic docu
 |---|---|
 | Frontend UI | Streamlit ≥ 1.35 |
 | Backend API | FastAPI + Uvicorn |
-| Authentication | Supabase Auth (JWT, email/password) |
+| Authentication | Supabase Auth (JWT, email/password and Google OAuth) |
 | Database | Supabase (PostgreSQL — `queries` table) |
 | LLM | Google Gemini via `google-genai` |
 | Default model | `gemini-3.5-flash-lite` |
@@ -302,14 +302,14 @@ All endpoints are documented interactively at `http://localhost:8000/docs`.
 |---|---|---|---|
 | `GET` | `/health` | None | Liveness check — returns status and version |
 | `GET` | `/status` | None | Active sessions, docs processed, uptime |
-| `POST` | `/upload` | None | Upload documents — creates session, returns `session_id` |
-| `POST` | `/process` | None | Chunk, embed, and build FAISS index |
-| `POST` | `/ask` | None | Run 4-agent pipeline, return structured synthesis |
-| `GET` | `/suggested-questions` | None | Generate questions from indexed documents |
-| `GET` | `/documents` | None | List all uploaded documents for current session |
-| `DELETE` | `/documents/{id}` | None | Delete specific document and update FAISS index |
+| `POST` | `/upload` | Bearer JWT | Upload documents — creates a user-owned session |
+| `POST` | `/process` | Bearer JWT | Chunk, embed, and build FAISS index for the caller's session |
+| `POST` | `/ask` | Bearer JWT | Run 4-agent pipeline, return structured synthesis |
+| `GET` | `/suggested-questions` | Bearer JWT | Generate questions from the caller's indexed documents |
+| `GET` | `/documents` | Bearer JWT | List the caller's uploaded documents |
+| `DELETE` | `/documents/{id}` | Bearer JWT | Delete a document owned by the caller and update FAISS index |
 | `GET` | `/history` | Bearer JWT | Return last 20 queries for the authenticated user |
-| `DELETE` | `/reset` | None | Delete session and remove temp files |
+| `DELETE` | `/reset` | Bearer JWT | Delete the caller's session and remove temp files |
 
 ### Example `/ask` request
 
@@ -605,6 +605,7 @@ Copy `env_template.txt` to `.env` and fill in the values below. The template fil
 | `API_PORT` | No | FastAPI port (default: `8000`) |
 | `LOGFIRE_TOKEN` | No locally; yes on Render | Pydantic Logfire write token or project API key with Send telemetry permission |
 | `LOGFIRE_ENVIRONMENT` | No | Telemetry environment label (default: `development`) |
+| `OAUTH_REDIRECT_URL` | No | Supabase OAuth return URL (local default: `http://localhost:8501/`; Render defaults to its public UI URL) |
 | `FIRECRAWL_API_KEY` | No | Enables supplementary web search |
 
 > The Supabase service key is used exclusively in `fastapi_app.py` to verify JWTs and write to the `queries` table. It is never loaded in `streamlit_app.py`.
@@ -655,6 +656,10 @@ The Blueprint uses Render's free web service plan for a no-cost demo. Free servi
    - `created_at` — timestamptz, default `now()`
 3. Enable Row Level Security on the `queries` table so users can only read their own rows
 4. Copy the Project URL, anon key, and service role key from Settings → API into your `.env`
+
+To enable Google sign-in, configure the Google provider in Supabase Auth and authorize the Supabase callback URL in your Google OAuth client. Add the local and production Streamlit URLs to Supabase Auth's redirect allow-list. Set `OAUTH_REDIRECT_URL` for each app environment; Render defaults to the UI service's public URL.
+
+The Streamlit app returns to Supabase through the PKCE OAuth flow. Set `OAUTH_REDIRECT_URL` in Streamlit Cloud secrets to that app's public URL; Render uses its public UI URL by default. The matching URL must be in Supabase's redirect allow-list. Document upload, processing, question, and session endpoints require the signed-in user's Bearer JWT, and each in-memory research session is bound to the user who created it.
 
 ---
 
@@ -768,6 +773,7 @@ python -m streamlit run streamlit_app.py
 - Confirm `SUPABASE_URL` and `SUPABASE_ANON_KEY` are set
 - The anon key must be the public key, not the service role key
 - Check that email confirmation settings in Supabase Auth match your expectations
+- For Google OAuth, verify Google is enabled in Supabase, the Supabase callback URI is authorized in Google, and the app's redirect URL is allowed in Supabase
 
 **"No key findings in synthesis"**
 - Ask a fresh question — the previous result in session may be stale

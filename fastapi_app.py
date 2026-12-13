@@ -142,7 +142,6 @@ class AskRequest(BaseModel):
     session_id: str
     question: str = Field(..., min_length=5, max_length=500)
     domain: Optional[str] = Field(None)
-    user_token: Optional[str] = Field(None, description="Supabase JWT token for history saving")
 
 
 class AskResponse(BaseModel):
@@ -221,8 +220,9 @@ def detect_prompt_injection(text: str) -> List[str]:
 class SessionState:
     """In-memory session state for a single client"""
 
-    def __init__(self, session_id: str, api_key: str):
+    def __init__(self, session_id: str, api_key: str, owner_user_id: Optional[str] = None):
         self.session_id = session_id
+        self.owner_user_id = owner_user_id
         self.created_at = datetime.now()
         self.last_accessed = datetime.now()
         self.coordinator = ResearchCoordinator(api_key)
@@ -260,7 +260,7 @@ class SessionManager:
         }
         self.startup_time = datetime.now()
 
-    def create_session(self) -> SessionState:
+    def create_session(self, owner_user_id: Optional[str] = None) -> SessionState:
         if not self.api_key:
             raise HTTPException(
                 status_code=503,
@@ -271,24 +271,28 @@ class SessionManager:
 
         # Task 4: Use secrets.token_urlsafe(16) for strong session IDs
         session_id = secrets.token_urlsafe(16)
-        session = SessionState(session_id, self.api_key)
+        session = SessionState(session_id, self.api_key, owner_user_id)
         self.sessions[session_id] = session
         self.stats["total_sessions_created"] += 1
         logger.info(f"Created session: {session_id}")
         return session
 
-    def get_session(self, session_id: str) -> SessionState:
+    def get_session(self, session_id: str, owner_user_id: Optional[str] = None) -> SessionState:
         if session_id not in self.sessions:
             raise HTTPException(
                 status_code=404,
                 detail=f"Session '{session_id}' not found or expired"
             )
         session = self.sessions[session_id]
+        if owner_user_id is not None and session.owner_user_id != owner_user_id:
+            raise HTTPException(status_code=404, detail="Session not found or expired")
         session.update_access_time()
         return session
 
-    def delete_session(self, session_id: str) -> bool:
+    def delete_session(self, session_id: str, owner_user_id: Optional[str] = None) -> bool:
         if session_id in self.sessions:
+            if owner_user_id is not None and self.sessions[session_id].owner_user_id != owner_user_id:
+                return False
             self.sessions[session_id].cleanup()
             del self.sessions[session_id]
             logger.info(f"Deleted session: {session_id}")
@@ -481,6 +485,7 @@ async def root():
 async def upload_documents(
     request: Request,
     files: List[UploadFile] = File(...),
+    current_user: Any = Depends(get_current_user),
     sm: SessionManager = Depends(get_session_manager),
 ) -> UploadResponse:
     """Upload research documents. Creates a new session."""
@@ -505,7 +510,7 @@ async def upload_documents(
                 detail=f"File {file.filename} exceeds 50 MB limit"
             )
 
-    session = sm.create_session()
+    session = sm.create_session(str(current_user.id))
     session.temp_dir = tempfile.mkdtemp(prefix=f"research_{session.session_id}_")
 
     supported_files = []
@@ -604,10 +609,11 @@ async def upload_documents(
 async def process_documents(
     req: ProcessRequest,
     background_tasks: BackgroundTasks,                   # ✅ fixed — no default
+    current_user: Any = Depends(get_current_user),
     sm: SessionManager = Depends(get_session_manager),
 ) -> ProcessResponse:
     """Process uploaded documents and build FAISS vector index."""
-    session = sm.get_session(req.session_id)
+    session = sm.get_session(req.session_id, str(current_user.id))
 
     if session.documents_uploaded == 0:
         raise HTTPException(
@@ -685,6 +691,7 @@ async def process_documents(
 async def ask_question(
     request: Request,
     req: AskRequest,
+    current_user: Any = Depends(get_current_user),
     sm: SessionManager = Depends(get_session_manager),
 ) -> AskResponse:
     """Ask a research question. Returns structured synthesis."""
@@ -711,7 +718,7 @@ async def ask_question(
             session_id=req.session_id,
         )
 
-    session = sm.get_session(req.session_id)
+    session = sm.get_session(req.session_id, str(current_user.id))
 
     if not session.vector_store_ready:
         raise HTTPException(
@@ -755,19 +762,17 @@ async def ask_question(
         logger.info(
             f"Session {req.session_id}: answered in {processing_time:.2f}s"
         )
-        # Save query to Supabase if token provided
-        if supabase and req.user_token:
+        # Save query against the user authenticated by the verified Bearer token.
+        if supabase:
             try:
-                user_response = supabase.auth.get_user(req.user_token)
-                if user_response and user_response.user:
-                    user_id = str(user_response.user.id)
-                    supabase.table("queries").insert({
-                        "user_id": user_id,
-                        "question": req.question,
-                        "synthesis": synthesis,
-                        "processing_time_seconds": round(processing_time, 2)
-                    }).execute()
-                    logger.info(f"Query saved for user {user_id[:8]}...")
+                user_id = str(current_user.id)
+                supabase.table("queries").insert({
+                    "user_id": user_id,
+                    "question": req.question,
+                    "synthesis": synthesis,
+                    "processing_time_seconds": round(processing_time, 2)
+                }).execute()
+                logger.info(f"Query saved for user {user_id[:8]}...")
             except Exception as e:
                 logger.warning(f"Failed to save query: {e}")
 
@@ -793,10 +798,11 @@ async def ask_question(
 @app.get("/suggested-questions", response_model=SuggestedQuestionsResponse, tags=["Research"])
 async def get_suggested_questions(
     session_id: str,
+    current_user: Any = Depends(get_current_user),
     sm: SessionManager = Depends(get_session_manager),
 ) -> SuggestedQuestionsResponse:
     """Get suggested research questions from uploaded documents."""
-    session = sm.get_session(session_id)
+    session = sm.get_session(session_id, str(current_user.id))
 
     if not session.vector_store_ready:
         raise HTTPException(
@@ -946,20 +952,22 @@ async def get_status(
 @app.delete("/reset", tags=["Session"])
 async def reset_session(
     session_id: str,
+    current_user: Any = Depends(get_current_user),
     sm: SessionManager = Depends(get_session_manager),
 ) -> Dict[str, str]:
     """Delete session and clean up all resources."""
-    success = sm.delete_session(session_id)
+    success = sm.delete_session(session_id, str(current_user.id))
     if success:
         return {"message": f"Session {session_id} reset successfully"}
     raise HTTPException(status_code=404, detail=f"Session {session_id} not found")
 @app.get("/documents", response_model=DocumentListResponse, tags=["Documents"])
 async def list_documents(
     session_id: str,
+    current_user: Any = Depends(get_current_user),
     sm: SessionManager = Depends(get_session_manager),
 ) -> DocumentListResponse:
     """List all uploaded documents for a session."""
-    session = sm.get_session(session_id)
+    session = sm.get_session(session_id, str(current_user.id))
     return DocumentListResponse(
         session_id=session_id,
         document_count=len(session.uploaded_files),
@@ -971,11 +979,12 @@ async def list_documents(
 async def delete_document(
     document_id: str,
     session_id: str,
+    current_user: Any = Depends(get_current_user),
     sm: SessionManager = Depends(get_session_manager),
 ) -> Dict[str, str]:
     """Delete a specific document from the session by document_id.
     Note: rebuilds the FAISS index after removal."""
-    session = sm.get_session(session_id)
+    session = sm.get_session(session_id, str(current_user.id))
 
     if document_id not in session.uploaded_files:
         raise HTTPException(

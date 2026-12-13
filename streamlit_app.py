@@ -9,6 +9,10 @@ import requests
 import json
 import os
 import html
+import base64
+import hashlib
+import secrets
+from urllib.parse import urlencode
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -54,6 +58,7 @@ API_TIMEOUT = 300
 
 SUPABASE_URL = os.getenv("SUPABASE_URL", "")
 SUPABASE_ANON_KEY = os.getenv("SUPABASE_ANON_KEY", "")
+SUPABASE_CONFIGURED = bool(SUPABASE_URL and SUPABASE_ANON_KEY)
 
 
 st.markdown("""
@@ -139,24 +144,6 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-# ── Supabase Client ────────────────────────────────────────────────────────
-
-def init_supabase_client():
-    """Initialise Supabase client using anon key only (safe for frontend)."""
-    if not SUPABASE_URL or not SUPABASE_ANON_KEY:
-        return None
-    try:
-        from supabase import create_client
-        return create_client(SUPABASE_URL, SUPABASE_ANON_KEY)
-    except ImportError:
-        logger.error("supabase package not installed — run: pip install supabase")
-        return None
-    except Exception as e:
-        logger.error(f"Supabase init failed: {e}")
-        return None
-
-supabase = init_supabase_client()
-
 # ── Session State ──────────────────────────────────────────────────────────
 
 def init_session_state():
@@ -164,6 +151,7 @@ def init_session_state():
         # auth
         "is_authenticated": False,
         "access_token": None,
+        "refresh_token": None,
         "user_email": None,
         # research workflow
         "api_session_id": None,
@@ -184,42 +172,196 @@ def init_session_state():
 init_session_state()
 
 
-def restore_from_cookies():
-    """Restore auth session from browser cookies on page refresh."""
-    token = cookies.get("access_token", "")
-    email = cookies.get("user_email", "")
-    if token and not st.session_state.get("is_authenticated"):
-        try:
-            if supabase:
-                user = supabase.auth.get_user(token)
-                if user and user.user:
-                    st.session_state.is_authenticated = True
-                    st.session_state.access_token = token
-                    st.session_state.user_email = email
-        except Exception:
-            # Token invalid or expired — clear cookies silently
-            cookies["access_token"] = ""
-            cookies["user_email"] = ""
-            cookies.save()
+class SupabaseAuthError(Exception):
+    """Readable error returned by Supabase Auth endpoints."""
 
+
+def _supabase_auth_request(method: str, endpoint: str, *, payload=None, params=None, token=None):
+    if not SUPABASE_CONFIGURED:
+        raise SupabaseAuthError("Set SUPABASE_URL and SUPABASE_ANON_KEY to enable sign-in.")
+
+    headers = {"apikey": SUPABASE_ANON_KEY, "Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    response = requests.request(
+        method,
+        f"{SUPABASE_URL.rstrip('/')}/auth/v1/{endpoint.lstrip('/')}",
+        headers=headers,
+        params=params,
+        json=payload,
+        timeout=20,
+    )
+    try:
+        data = response.json()
+    except ValueError:
+        data = {}
+    if not response.ok:
+        message = (
+            data.get("msg") or data.get("message") or data.get("error_description")
+            or data.get("error") or f"Supabase Auth returned HTTP {response.status_code}"
+        )
+        raise SupabaseAuthError(str(message))
+    return data
+
+
+def _save_auth_session(session: Dict[str, Any], user: Optional[Dict[str, Any]] = None):
+    access_token = session.get("access_token")
+    refresh_token = session.get("refresh_token")
+    user = user or session.get("user") or {}
+    if not access_token:
+        raise SupabaseAuthError("Supabase did not return an access token.")
+
+    email = user.get("email") or st.session_state.get("user_email") or ""
+    st.session_state.is_authenticated = True
+    st.session_state.access_token = access_token
+    st.session_state.refresh_token = refresh_token
+    st.session_state.user_email = email
+    cookies["access_token"] = access_token
+    cookies["refresh_token"] = refresh_token or ""
+    cookies["user_email"] = email
+    cookies["oauth_code_verifier"] = ""
+    cookies.save()
+
+
+def _clear_auth_cookies():
+    for name in ("access_token", "refresh_token", "user_email", "oauth_code_verifier"):
+        cookies[name] = ""
+    cookies.save()
+
+
+def _token_expiry(token: str) -> Optional[int]:
+    try:
+        payload = token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        return int(json.loads(base64.urlsafe_b64decode(payload)).get("exp"))
+    except (IndexError, ValueError, TypeError, json.JSONDecodeError):
+        return None
+
+
+def _refresh_auth_session(refresh_token: str) -> Dict[str, Any]:
+    return _supabase_auth_request(
+        "POST", "token", params={"grant_type": "refresh_token"},
+        payload={"refresh_token": refresh_token},
+    )
+
+
+def restore_from_cookies():
+    """Restore or refresh the Supabase session stored for this browser."""
+    if st.session_state.get("is_authenticated"):
+        token = st.session_state.get("access_token") or ""
+        expiry = _token_expiry(token) if token else None
+        if expiry and expiry > int(datetime.now().timestamp()) + 60:
+            return
+
+    token = cookies.get("access_token", "")
+    refresh_token = cookies.get("refresh_token", "")
+    email = cookies.get("user_email", "")
+    if not token and not refresh_token:
+        return
+
+    try:
+        expiry = _token_expiry(token) if token else None
+        active_refresh_token = refresh_token
+        if not token or (expiry and expiry <= int(datetime.now().timestamp()) + 60):
+            if not refresh_token:
+                raise SupabaseAuthError("Your session expired. Please sign in again.")
+            refreshed = _refresh_auth_session(refresh_token)
+            _save_auth_session(refreshed)
+            token = refreshed["access_token"]
+            active_refresh_token = refreshed.get("refresh_token") or refresh_token
+            email = (refreshed.get("user") or {}).get("email") or email
+
+        user = _supabase_auth_request("GET", "user", token=token)
+        _save_auth_session({"access_token": token, "refresh_token": active_refresh_token}, user=user)
+        st.session_state.user_email = email or user.get("email", "")
+        cookies["user_email"] = st.session_state.user_email
+        cookies.save()
+    except Exception as exc:
+        logger.info("Clearing invalid Supabase session: %s", exc)
+        _clear_auth_cookies()
+        st.session_state.is_authenticated = False
+        st.session_state.access_token = None
+        st.session_state.refresh_token = None
+        st.session_state.user_email = None
+
+
+def _oauth_redirect_url() -> str:
+    configured = os.getenv("OAUTH_REDIRECT_URL", "").strip()
+    if configured:
+        return configured
+    render_url = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+    return f"{render_url}/" if render_url else "http://localhost:8501/"
+
+
+def _google_oauth_url() -> str:
+    verifier = cookies.get("oauth_code_verifier", "")
+    if not verifier:
+        verifier = secrets.token_urlsafe(48)
+        cookies["oauth_code_verifier"] = verifier
+        cookies.save()
+    challenge = base64.urlsafe_b64encode(
+        hashlib.sha256(verifier.encode("ascii")).digest()
+    ).decode("ascii").rstrip("=")
+    query = urlencode({
+        "provider": "google",
+        "redirect_to": _oauth_redirect_url(),
+        "code_challenge": challenge,
+        "code_challenge_method": "s256",
+    })
+    return f"{SUPABASE_URL.rstrip('/')}/auth/v1/authorize?{query}"
+
+
+def handle_oauth_callback():
+    """Exchange a Supabase PKCE callback code and restore the user session."""
+    error = st.query_params.get("error_description") or st.query_params.get("error")
+    code = st.query_params.get("code")
+    if error:
+        _clear_auth_cookies()
+        st.query_params.clear()
+        st.error(f"Google sign-in failed: {error}")
+        return
+    if not code:
+        return
+
+    verifier = cookies.get("oauth_code_verifier", "")
+    if not verifier:
+        st.query_params.clear()
+        st.error("Sign-in could not be completed because its security verifier expired. Please try again.")
+        return
+
+    try:
+        with st.spinner("Completing Google sign-in..."):
+            session = _supabase_auth_request(
+                "POST", "token", params={"grant_type": "pkce"},
+                payload={"auth_code": code, "code_verifier": verifier},
+            )
+        _save_auth_session(session)
+        st.query_params.clear()
+        st.rerun()
+    except Exception as exc:
+        cookies["oauth_code_verifier"] = ""
+        cookies.save()
+        st.query_params.clear()
+        st.error(f"Google sign-in failed: {exc}")
+
+
+handle_oauth_callback()
 restore_from_cookies()
 
 # ── Auth Helpers ───────────────────────────────────────────────────────────
 
 def logout():
     """Sign out from Supabase, clear session state and cookies."""
-    if supabase and st.session_state.access_token:
+    if SUPABASE_CONFIGURED and st.session_state.access_token:
         try:
-            supabase.auth.sign_out()
+            _supabase_auth_request("POST", "logout", token=st.session_state.access_token)
         except Exception as e:
             logger.warning(f"Supabase sign_out error (ignoring): {e}")
 
-    # Clear cookies
-    cookies["access_token"] = ""
-    cookies["user_email"] = ""
-    cookies.save()
+    _clear_auth_cookies()
     for key in [
-        "is_authenticated", "access_token", "user_email",
+        "is_authenticated", "access_token", "refresh_token", "user_email",
         "api_session_id", "vector_store_ready", "documents_info",
         "last_answer", "api_healthy", "api_checked_at",
         "active_tab", "selected_question", "ask_inner_tab", "suggestions",
@@ -254,21 +396,17 @@ def render_login_form():
         if not email.strip() or not password:
             st.error("Please enter email and password.")
             return
-        if supabase is None:
+        if not SUPABASE_CONFIGURED:
             st.error("Cannot connect to authentication service. Check SUPABASE_URL and SUPABASE_ANON_KEY.")
             return
         try:
             with st.spinner("Signing in..."):
-                resp = supabase.auth.sign_in_with_password(
-                    {"email": email.strip(), "password": password}
+                resp = _supabase_auth_request(
+                    "POST", "token", params={"grant_type": "password"},
+                    payload={"email": email.strip(), "password": password},
                 )
-            if resp.user and resp.session:
-                st.session_state.is_authenticated = True
-                st.session_state.access_token = resp.session.access_token
-                st.session_state.user_email = resp.user.email
-                cookies["access_token"] = resp.session.access_token
-                cookies["user_email"] = resp.user.email
-                cookies.save()
+            if resp.get("user") and resp.get("access_token"):
+                _save_auth_session(resp)
                 with st.spinner("Loading your workspace..."):
                     import time
                     time.sleep(0.5)
@@ -305,20 +443,18 @@ def render_signup_form():
         if password != confirm:
             st.error("Passwords do not match.")
             return
-        if supabase is None:
+        if not SUPABASE_CONFIGURED:
             st.error("Cannot connect to authentication service. Check SUPABASE_URL and SUPABASE_ANON_KEY.")
             return
         try:
             with st.spinner("Creating account..."):
-                resp = supabase.auth.sign_up(
-                    {"email": email.strip(), "password": password}
+                resp = _supabase_auth_request(
+                    "POST", "signup",
+                    payload={"email": email.strip(), "password": password},
                 )
-            if resp.user:
-                # If email confirmation is enabled, session will be None
-                if resp.session:
-                    st.session_state.is_authenticated = True
-                    st.session_state.access_token = resp.session.access_token
-                    st.session_state.user_email = resp.user.email
+            if resp.get("user"):
+                if resp.get("access_token"):
+                    _save_auth_session(resp)
                     st.rerun()
                 else:
                     st.success("Account created! Check your email to confirm before logging in.")
@@ -347,10 +483,17 @@ def render_login_page():
         tab_login, tab_signup = st.tabs(["Login", "Sign Up"])
         with tab_login:
             render_login_form()
+            if SUPABASE_CONFIGURED:
+                st.divider()
+                st.link_button(
+                    "Continue with Google",
+                    _google_oauth_url(),
+                    use_container_width=True,
+                )
         with tab_signup:
             render_signup_form()
 
-        if not SUPABASE_URL or not SUPABASE_ANON_KEY:
+        if not SUPABASE_CONFIGURED:
             st.warning(
                 "⚠️ SUPABASE_URL or SUPABASE_ANON_KEY not set. "
                 "Auth is disabled — set these in your .env file."
@@ -457,6 +600,7 @@ def upload_documents(uploaded_files: list) -> Optional[Dict[str, Any]]:
             response = requests.post(
                 f"{API_BASE_URL}/upload",
                 files=files,
+                headers=_auth_headers(),
                 timeout=API_TIMEOUT,
             )
             response.raise_for_status()
@@ -493,6 +637,7 @@ def process_documents() -> Optional[Dict[str, Any]]:
             response = requests.post(
                 f"{API_BASE_URL}/process",
                 json={"session_id": st.session_state.api_session_id},
+                headers=_auth_headers(),
                 timeout=API_TIMEOUT,
             )
             response.raise_for_status()
@@ -527,12 +672,11 @@ def ask_question(question: str, domain: Optional[str] = None) -> Optional[Dict[s
         }
         if domain:
             payload["domain"] = domain
-        if st.session_state.get("access_token"):
-            payload["user_token"] = st.session_state.access_token
         with st.spinner("Generating synthesis..."):
             response = requests.post(
                 f"{API_BASE_URL}/ask",
                 json=payload,
+                headers=_auth_headers(),
                 timeout=API_TIMEOUT,
             )
             response.raise_for_status()
@@ -561,6 +705,7 @@ def get_suggested_questions() -> Optional[Dict[str, Any]]:
             response = requests.get(
                 f"{API_BASE_URL}/suggested-questions",
                 params={"session_id": st.session_state.api_session_id},
+                headers=_auth_headers(),
                 timeout=API_TIMEOUT,
             )
             response.raise_for_status()
@@ -578,6 +723,7 @@ def reset_session() -> bool:
         requests.delete(
             f"{API_BASE_URL}/reset",
             params={"session_id": st.session_state.api_session_id},
+            headers=_auth_headers(),
             timeout=10,
         )
     except Exception as e:
