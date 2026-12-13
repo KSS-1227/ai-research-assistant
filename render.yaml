@@ -17,6 +17,8 @@ services:
         sync: false
       - key: SUPABASE_SERVICE_KEY
         sync: false
+      - key: OAUTH_STATE_API_KEY
+        sync: false
       - key: FIRECRAWL_API_KEY
         sync: false
 
@@ -38,4 +40,6 @@ services:
       - key: SUPABASE_URL
         sync: false
       - key: SUPABASE_ANON_KEY
+        sync: false
+      - key: OAUTH_STATE_API_KEY
         sync: false

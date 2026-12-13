@@ -12,13 +12,14 @@ import html
 import base64
 import hashlib
 import secrets
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit, urlunsplit, parse_qsl
 from dotenv import load_dotenv
 
 load_dotenv()
 from typing import Optional, Dict, Any
 from datetime import datetime
 import logging
+from oauth_pkce_store import STATE_PATTERN
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -58,7 +59,7 @@ try:
     _cookie_manager = stx.CookieManager(key="research_assistant_cookie_manager")
 except Exception as exc:
     _cookie_init_error = exc
-    logger.warning("Cookie component unavailable; using session-only auth state: %s", exc)
+    logger.exception("Cookie component unavailable; %s: %s", type(exc).__name__, exc)
 
 
 class CookieStore:
@@ -304,12 +305,11 @@ def _save_auth_session(session: Dict[str, Any], user: Optional[Dict[str, Any]] =
     cookies["access_token"] = access_token
     cookies["refresh_token"] = refresh_token or ""
     cookies["user_email"] = email
-    cookies["oauth_code_verifier"] = ""
     cookies.save()
 
 
 def _clear_auth_cookies():
-    for name in ("access_token", "refresh_token", "user_email", "oauth_code_verifier"):
+    for name in ("access_token", "refresh_token", "user_email"):
         cookies[name] = ""
     cookies.save()
 
@@ -379,17 +379,34 @@ def _oauth_redirect_url() -> str:
 
 
 def _google_oauth_url() -> str:
-    verifier = cookies.get("oauth_code_verifier", "")
-    if not verifier:
-        verifier = secrets.token_urlsafe(48)
-        cookies["oauth_code_verifier"] = verifier
-        cookies.save()
+    state = secrets.token_urlsafe(32)
+    verifier = secrets.token_urlsafe(48)
     challenge = base64.urlsafe_b64encode(
         hashlib.sha256(verifier.encode("ascii")).digest()
     ).decode("ascii").rstrip("=")
+    state_api_key = _runtime_setting("OAUTH_STATE_API_KEY")
+    if not state_api_key:
+        raise RuntimeError("OAuth state storage is not configured on the UI")
+    response = requests.post(
+        f"{API_BASE_URL.rstrip('/')}/oauth/pkce/start",
+        headers={"X-OAuth-State-Key": state_api_key},
+        json={"state": state, "code_verifier": verifier},
+        timeout=15,
+    )
+    if response.status_code != 204:
+        raise RuntimeError("Could not prepare a secure Google sign-in session")
+    callback = urlsplit(_oauth_redirect_url())
+    callback_query = [
+        (key, value) for key, value in parse_qsl(callback.query, keep_blank_values=True)
+        if key != "state"
+    ]
+    callback_query.append(("state", state))
     query = urlencode({
         "provider": "google",
-        "redirect_to": _oauth_redirect_url(),
+        "redirect_to": urlunsplit((
+            callback.scheme, callback.netloc, callback.path,
+            urlencode(callback_query), callback.fragment,
+        )),
         "code_challenge": challenge,
         "code_challenge_method": "s256",
     })
@@ -400,42 +417,53 @@ def handle_oauth_callback():
     """Exchange a Supabase PKCE callback code and restore the user session."""
     error = st.query_params.get("error_description") or st.query_params.get("error")
     code = st.query_params.get("code")
+    state = st.query_params.get("state")
     if error:
-        _clear_auth_cookies()
         st.query_params.clear()
-        st.error(f"Google sign-in failed: {error}")
+        st.error("Google sign-in failed. Please try again.")
         return
     if not code:
         return
 
-    verifier = cookies.get("oauth_code_verifier", "")
-    if not verifier:
-        if cookies.manager:
-            attempts = st.session_state.get("_oauth_cookie_restore_attempts", 0)
-            if attempts < 2:
-                st.session_state["_oauth_cookie_restore_attempts"] = attempts + 1
-                st.info("Restoring your Google sign-in state from the browser...")
-                return
+    if not isinstance(state, str) or not STATE_PATTERN.fullmatch(state):
         st.query_params.clear()
-        st.session_state.pop("_oauth_cookie_restore_attempts", None)
-        st.error("Sign-in could not be completed because its security verifier expired. Please try again.")
+        st.error("Sign-in session expired, please try again")
+        if st.button("Try Google sign-in again", key="oauth_retry_missing_state"):
+            st.rerun()
         return
 
     try:
+        state_api_key = _runtime_setting("OAUTH_STATE_API_KEY")
+        if not state_api_key:
+            raise RuntimeError("OAuth state storage is not configured")
+        state_response = requests.post(
+            f"{API_BASE_URL.rstrip('/')}/oauth/pkce/consume",
+            headers={"X-OAuth-State-Key": state_api_key},
+            json={"state": state},
+            timeout=15,
+        )
+        if state_response.status_code in (400, 410):
+            st.query_params.clear()
+            st.error("Sign-in session expired, please try again")
+            if st.button("Try Google sign-in again", key="oauth_retry_expired_state"):
+                st.rerun()
+            return
+        if not state_response.ok:
+            raise RuntimeError("Could not retrieve the secure sign-in session")
+        verifier = state_response.json().get("code_verifier")
+        if not isinstance(verifier, str):
+            raise RuntimeError("Could not retrieve the secure sign-in session")
         with st.spinner("Completing Google sign-in..."):
             session = _supabase_auth_request(
                 "POST", "token", params={"grant_type": "pkce"},
                 payload={"auth_code": code, "code_verifier": verifier},
             )
         _save_auth_session(session)
-        st.session_state.pop("_oauth_cookie_restore_attempts", None)
         st.query_params.clear()
         st.rerun()
-    except Exception as exc:
-        cookies["oauth_code_verifier"] = ""
-        cookies.save()
+    except Exception:
         st.query_params.clear()
-        st.error(f"Google sign-in failed: {exc}")
+        st.error("Google sign-in could not be completed. Please try again.")
 
 
 handle_oauth_callback()
@@ -577,11 +605,17 @@ def render_login_page():
             render_login_form()
             if SUPABASE_CONFIGURED:
                 st.divider()
-                st.link_button(
-                    "Continue with Google",
-                    _google_oauth_url(),
-                    use_container_width=True,
-                )
+                try:
+                    google_url = _google_oauth_url()
+                except Exception:
+                    logger.exception("Could not prepare Google sign-in")
+                    st.error("Google sign-in is temporarily unavailable. Please try again later.")
+                else:
+                    st.link_button(
+                        "Continue with Google",
+                        google_url,
+                        use_container_width=True,
+                    )
         with tab_signup:
             render_signup_form()
 

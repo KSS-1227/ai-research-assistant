@@ -40,7 +40,7 @@ try:
 except ImportError:
     _logfire_available = False
 
-from fastapi import FastAPI, File, UploadFile, HTTPException, Depends, BackgroundTasks, Security, Request
+from fastapi import FastAPI, File, UploadFile, HTTPException, Depends, BackgroundTasks, Security, Request, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel, Field
@@ -52,6 +52,7 @@ except ImportError:
     _supabase_available = False
 
 from core.coordinator import ResearchCoordinator
+from oauth_pkce_store import OAuthPKCEStateError, OAuthPKCEStateStore, SupabaseOAuthPKCERepository
 
 
 def make_llm_call_fn(coordinator):
@@ -111,6 +112,11 @@ if SUPABASE_URL and SUPABASE_KEY:
 else:
     logger.info("Supabase not configured — running without auth/history")
 
+OAUTH_STATE_API_KEY = os.getenv("OAUTH_STATE_API_KEY", "")
+oauth_pkce_store = (
+    OAuthPKCEStateStore(SupabaseOAuthPKCERepository(supabase)) if supabase else None
+)
+
 security = HTTPBearer(auto_error=False)
 
 # ── Pydantic Models ───────────────────────────────────────────────────────
@@ -136,6 +142,28 @@ class ProcessResponse(BaseModel):
     vector_store_size: int = 0
     processing_time_seconds: float
     message: str
+
+
+class OAuthPKCEStartRequest(BaseModel):
+    state: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$")
+    code_verifier: str = Field(pattern=r"^[A-Za-z0-9._~-]{43,128}$")
+
+
+class OAuthPKCEStateRequest(BaseModel):
+    state: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$")
+
+
+async def require_oauth_state_key(x_oauth_state_key: Optional[str] = Header(default=None)):
+    if not OAUTH_STATE_API_KEY:
+        raise HTTPException(status_code=503, detail="OAuth state storage is not configured")
+    if not x_oauth_state_key or not secrets.compare_digest(x_oauth_state_key, OAUTH_STATE_API_KEY):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+def get_oauth_pkce_store() -> OAuthPKCEStateStore:
+    if oauth_pkce_store is None:
+        raise HTTPException(status_code=503, detail="OAuth state storage is not configured")
+    return oauth_pkce_store
 
 
 class AskRequest(BaseModel):
@@ -426,6 +454,36 @@ async def health_check() -> HealthResponse:
         timestamp=datetime.now().isoformat(),
         api_ready=session_manager is not None,
     )
+
+
+@app.post("/oauth/pkce/start", status_code=204, tags=["Authentication"])
+async def start_oauth_pkce(
+    request: OAuthPKCEStartRequest,
+    _: None = Depends(require_oauth_state_key),
+    store: OAuthPKCEStateStore = Depends(get_oauth_pkce_store),
+):
+    try:
+        store.create(request.state, request.code_verifier)
+    except OAuthPKCEStateError:
+        raise HTTPException(status_code=400, detail="Invalid OAuth state")
+    except Exception:
+        logger.exception("Could not store OAuth PKCE state")
+        raise HTTPException(status_code=503, detail="OAuth state storage unavailable")
+
+
+@app.post("/oauth/pkce/consume", tags=["Authentication"])
+async def consume_oauth_pkce(
+    request: OAuthPKCEStateRequest,
+    _: None = Depends(require_oauth_state_key),
+    store: OAuthPKCEStateStore = Depends(get_oauth_pkce_store),
+):
+    try:
+        return {"code_verifier": store.consume(request.state)}
+    except OAuthPKCEStateError:
+        raise HTTPException(status_code=410, detail="OAuth sign-in session expired")
+    except Exception:
+        logger.exception("Could not consume OAuth PKCE state")
+        raise HTTPException(status_code=503, detail="OAuth state storage unavailable")
 
 
 @app.get("/history", tags=["Research"])

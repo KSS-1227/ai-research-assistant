@@ -23,6 +23,10 @@ OAUTH_REDIRECT_URL=http://localhost:8501/
 # Service role key — ONLY used server-side in fastapi_app.py, NEVER in Streamlit
 SUPABASE_SERVICE_KEY=your-supabase-service-role-key-here
 
+# Shared secret protecting the API's pre-auth OAuth PKCE state endpoints.
+# Use the same randomly generated value in the API and Streamlit UI deployments.
+OAUTH_STATE_API_KEY=generate-a-long-random-secret
+
 # ── API URLs (optional overrides) ────────────────────────────────────────
 API_BASE_URL=http://localhost:8000
 API_HOST=0.0.0.0

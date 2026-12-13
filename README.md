@@ -600,6 +600,7 @@ Copy `env_template.txt` to `.env` and fill in the values below. The template fil
 | `SUPABASE_URL` | For auth | Your Supabase project URL |
 | `SUPABASE_ANON_KEY` | For auth | Public anon key — safe for frontend use |
 | `SUPABASE_SERVICE_KEY` | For history | Service role key — **server-side only**, never in UI |
+| `OAUTH_STATE_API_KEY` | For Google OAuth | Shared secret between the API and UI, used to protect short-lived PKCE state storage |
 | `API_BASE_URL` | No | FastAPI base URL (default: `http://localhost:8000`) |
 | `API_HOST` | No | FastAPI bind host (default: `0.0.0.0`) |
 | `API_PORT` | No | FastAPI port (default: `8000`) |
@@ -608,7 +609,7 @@ Copy `env_template.txt` to `.env` and fill in the values below. The template fil
 | `OAUTH_REDIRECT_URL` | No | Supabase OAuth return URL (local default: `http://localhost:8501/`; Render defaults to its public UI URL) |
 | `FIRECRAWL_API_KEY` | No | Enables supplementary web search |
 
-> The Supabase service key is used exclusively in `fastapi_app.py` to verify JWTs and write to the `queries` table. It is never loaded in `streamlit_app.py`.
+> The Supabase service key is used exclusively in `fastapi_app.py` to verify JWTs and access database tables. It is never loaded in `streamlit_app.py`.
 
 ---
 
@@ -636,7 +637,7 @@ Sign-in is handled directly by Supabase in the Streamlit service, so it does not
 The root [render.yaml](render.yaml) Blueprint defines two web services: a FastAPI API and a Streamlit UI. The UI connects to the API over Render's private network. The API binds to Render's injected `PORT`, and both services define health checks.
 
 1. Push this repository to GitHub and create a new Blueprint in Render from the repository's root `render.yaml`.
-2. Provide the prompted secrets: `GEMINI_API_KEY`, `LOGFIRE_TOKEN`, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_KEY`, and `FIRECRAWL_API_KEY`. Render generates `COOKIE_SECRET` for the UI.
+2. Provide the prompted secrets: `GEMINI_API_KEY`, `LOGFIRE_TOKEN`, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_KEY`, `OAUTH_STATE_API_KEY`, and `FIRECRAWL_API_KEY`. Set the same `OAUTH_STATE_API_KEY` value on both services. For Streamlit Cloud, add this value in app secrets. Render generates `COOKIE_SECRET` for the UI.
 3. After both services are live, open the Streamlit service URL. Make a question request and confirm traces appear in Logfire Live view with the `production` environment.
 
 The Blueprint uses Render's free web service plan for a no-cost demo. Free services can sleep when idle, and this app keeps uploaded files, indexes, and sessions in memory, so a restart, sleep cycle, or redeploy clears the current research session. Keep one API instance because sessions are held in process memory.
@@ -659,7 +660,7 @@ The Blueprint uses Render's free web service plan for a no-cost demo. Free servi
 
 To enable Google sign-in, configure the Google provider in Supabase Auth and authorize the Supabase callback URL in your Google OAuth client. Add the local and production Streamlit URLs to Supabase Auth's redirect allow-list. Set `OAUTH_REDIRECT_URL` for each app environment; Render defaults to the UI service's public URL.
 
-The Streamlit app returns to Supabase through the PKCE OAuth flow. Set `OAUTH_REDIRECT_URL` in Streamlit Cloud secrets to that app's public URL; Render uses its public UI URL by default. The matching URL must be in Supabase's redirect allow-list. Document upload, processing, question, and session endpoints require the signed-in user's Bearer JWT, and each in-memory research session is bound to the user who created it.
+The Streamlit app returns to Supabase through the PKCE OAuth flow. The verifier is held for ten minutes in `oauth_pkce_states` by the FastAPI service and consumed once on callback, so it does not depend on browser cookies or Streamlit session state. Set `OAUTH_REDIRECT_URL` in Streamlit Cloud secrets to that app's public URL; Render uses its public UI URL by default. The matching callback URL (including the appended state query) must be allowed in Supabase Auth redirect URLs; use a wildcard such as `https://your-app.streamlit.app/**` and `http://localhost:8501/**`. Set the same `OAUTH_STATE_API_KEY` in the UI and API deployments. Document upload, processing, question, and session endpoints require the signed-in user's Bearer JWT, and each in-memory research session is bound to the user who created it.
 
 ---
 
