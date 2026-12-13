@@ -30,12 +30,25 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
+
+def _runtime_setting(name: str, default: str = "") -> str:
+    """Read deployment settings from environment variables or Streamlit secrets."""
+    value = os.getenv(name, "").strip()
+    if value:
+        return value
+    try:
+        value = st.secrets.get(name, default)
+    except Exception:
+        value = default
+    return str(value).strip()
+
+
 from cryptography.fernet import Fernet, InvalidToken
 
 # ── Cookie Manager ────────────────────────────────────────────────────────
 # Instantiate once at script scope. If the browser component is unavailable,
 # the app continues with Streamlit session state (persistence lasts for the tab).
-COOKIE_SECRET = os.getenv("COOKIE_SECRET", "")
+COOKIE_SECRET = _runtime_setting("COOKIE_SECRET")
 COOKIE_PREFIX = "research_assistant_"
 _cookie_manager = None
 _cookie_init_error = None
@@ -90,7 +103,7 @@ class CookieStore:
             encrypted = self.fernet.encrypt(value.encode("utf-8")).decode("ascii")
             secure_cookie = (
                 bool(os.getenv("RENDER_EXTERNAL_URL"))
-                or "streamlit.app" in os.getenv("OAUTH_REDIRECT_URL", "")
+                or "streamlit.app" in _runtime_setting("OAUTH_REDIRECT_URL")
             )
             self.manager.set(
                 f"{self.prefix}{name}",
@@ -358,7 +371,7 @@ def restore_from_cookies():
 
 
 def _oauth_redirect_url() -> str:
-    configured = os.getenv("OAUTH_REDIRECT_URL", "").strip()
+    configured = _runtime_setting("OAUTH_REDIRECT_URL")
     if configured:
         return configured
     render_url = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
