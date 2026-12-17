@@ -28,8 +28,10 @@ class GoogleEmbeddings(Embeddings):
         self,
         api_key: str,
         model: str = SystemConfig.DOCUMENT_CONFIG["embedding_model"],
+        dimension: int = None,
     ):
         self.model      = model
+        self.dimension  = dimension
         self.call_count = 0
         self.total_tokens = 0
         self._client    = genai.Client(api_key=api_key)
@@ -44,7 +46,7 @@ class GoogleEmbeddings(Embeddings):
                     model=self.model,
                     contents=text,
                     config=genai_types.EmbedContentConfig(
-                        task_type="RETRIEVAL_DOCUMENT"
+                        task_type="RETRIEVAL_DOCUMENT", output_dimensionality=self.dimension
                     ),
                 )
                 embeddings.append(result.embeddings[0].values)
@@ -52,6 +54,8 @@ class GoogleEmbeddings(Embeddings):
                 self.total_tokens += len(text.split())
             except Exception as exc:
                 logger.error("Embedding failed for chunk (len=%d): %s", len(text), exc)
+                if self.dimension is not None:
+                    raise RuntimeError("Document embedding failed") from exc
                 embeddings.append([0.0] * _EMBEDDING_DIM)
 
         logger.info("Embedded %d documents | model=%s", len(texts), self.model)
@@ -64,7 +68,7 @@ class GoogleEmbeddings(Embeddings):
                 model=self.model,
                 contents=text,
                 config=genai_types.EmbedContentConfig(
-                    task_type="RETRIEVAL_QUERY"
+                    task_type="RETRIEVAL_QUERY", output_dimensionality=self.dimension
                 ),
             )
             self.call_count   += 1
@@ -73,6 +77,8 @@ class GoogleEmbeddings(Embeddings):
             return result.embeddings[0].values
         except Exception as exc:
             logger.error("Query embedding failed: %s", exc)
+            if self.dimension is not None:
+                raise RuntimeError("Query embedding failed") from exc
             return [0.0] * _EMBEDDING_DIM
 
     def get_usage_stats(self) -> dict:

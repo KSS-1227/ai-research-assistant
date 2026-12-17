@@ -84,7 +84,7 @@ class ResearchCoordinator:
     - Expose system stats and reset controls to the UI
     """
 
-    def __init__(self, api_key: str):
+    def __init__(self, api_key: str, persistent_store=None, collection_id=None, owner_id=None):
         """
         Initialise all subsystems with a single Gemini API key.
         The same key is used for both LLM calls and Google embeddings.
@@ -94,7 +94,7 @@ class ResearchCoordinator:
         # Core infrastructure
         self.llm              = LLMInterface(api_key)
         self.memory           = ResearchMemory()
-        self.document_processor = DocumentProcessor(api_key)
+        self.document_processor = DocumentProcessor(api_key, persistent_store, collection_id, owner_id)
         self.pipeline_logger  = PipelineLogger()
 
         # Agents — order reflects pipeline execution order
@@ -220,11 +220,11 @@ class ResearchCoordinator:
         return self.document_processor.get_processing_stats()
 
     def process_document(
-        self, file_path: str, file_type: str = None
+        self, file_path: str, file_type: str = None, **document_options
     ) -> Dict[str, Any]:
         """Process a single document file and add it to the FAISS index."""
         try:
-            result = self.document_processor.process_document(file_path, file_type)
+            result = self.document_processor.process_document(file_path, file_type, **document_options)
             return result
         except Exception as exc:
             return {"success": False, "error": str(exc), "file_path": file_path}

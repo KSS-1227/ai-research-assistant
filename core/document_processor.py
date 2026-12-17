@@ -61,7 +61,7 @@ class DocumentProcessor:
     - No OpenAI dependency
     """
     
-    def __init__(self, google_api_key: str):
+    def __init__(self, google_api_key: str, persistent_store=None, collection_id=None, owner_id=None):
         """
         Initialize document processor with Google API key.
         
@@ -69,7 +69,12 @@ class DocumentProcessor:
             google_api_key: Google API key for embeddings (same as Gemini)
         """
         self.google_api_key = google_api_key
-        self.embeddings = GoogleEmbeddings(google_api_key)
+        self.persistent_store = persistent_store
+        self.collection_id = collection_id
+        self.owner_id = owner_id
+        if persistent_store and not (collection_id and owner_id):
+            raise ValueError("Persistent storage requires a collection and owner")
+        self.embeddings = GoogleEmbeddings(google_api_key, dimension=768 if persistent_store else None)
         self.vector_store: Optional[FAISS] = None
         self.documents: List[Document] = []
         self.bm25_index: Optional[BM25Okapi] = None   # keyword search index
@@ -87,7 +92,8 @@ class DocumentProcessor:
             'vector_store_size': 0
         }
     
-    def process_document(self, file_path: str, file_type: str = None, original_filename: str = None) -> Dict[str, Any]:
+    def process_document(self, file_path: str, file_type: str = None, original_filename: str = None,
+                         document_id: str = None, size_kb: float = 0) -> Dict[str, Any]:
         """
         Process a single document and add to vector store.
         
@@ -169,6 +175,14 @@ class DocumentProcessor:
                     'total_chunks': len(chunks)
                 })
             
+            if self.persistent_store:
+                if not document_id:
+                    raise ValueError("Persistent storage requires a document ID")
+                vectors = self.embeddings.embed_documents([c.page_content for c in chunks])
+                self.persistent_store.save_document(
+                    self.collection_id, self.owner_id, document_id, filename, size_kb, chunks, vectors
+                )
+
             # Update processing stats
             self.processing_stats['total_documents'] += 1
             self.processing_stats['total_chunks'] += len(chunks)
@@ -178,7 +192,9 @@ class DocumentProcessor:
             self.documents.extend(chunks)
             
             # Create or update vector store
-            if self.vector_store is None:
+            if self.persistent_store:
+                pass  # Embeddings and chunks were stored atomically above.
+            elif self.vector_store is None:
                 self.vector_store = FAISS.from_documents(chunks, self.embeddings)
             else:
                 self.vector_store.add_documents(chunks)
@@ -198,7 +214,9 @@ class DocumentProcessor:
             self.llm_call_count = self.embedding_call_count  # keep alias in sync
             
             # Update vector store size
-            self.processing_stats['vector_store_size'] = len(self.vector_store.index_to_docstore_id)
+            self.processing_stats['vector_store_size'] = (
+                len(self.documents) if self.persistent_store else len(self.vector_store.index_to_docstore_id)
+            )
             
             return {
                 'success': True,
@@ -330,7 +348,7 @@ class DocumentProcessor:
         Returns:
             List of relevant document chunks with scores and metadata
         """
-        if not self.vector_store:
+        if not self.persistent_store and not self.vector_store:
             logger.warning("Vector store not initialized")
             return []
         
@@ -346,6 +364,26 @@ class DocumentProcessor:
             # Fetch k*3 candidates to give re-ranker enough material,
             # but enforce page diversity so early pages don't dominate.
             fetch_k = min(k * 3, 100)
+            if self.persistent_store:
+                rows = self.persistent_store.search(
+                    self.collection_id, self.owner_id, self.embeddings.embed_query(query), fetch_k
+                )
+                page_counts, diverse = {}, []
+                for row in rows:
+                    metadata = row["metadata"]
+                    page_key = (metadata.get("source_file"), metadata.get("page", 0))
+                    if page_counts.get(page_key, 0) < 2:
+                        diverse.append(row)
+                        page_counts[page_key] = page_counts.get(page_key, 0) + 1
+                rows = diverse if len(diverse) >= k else rows
+                return [{
+                    "content": row["content"], "metadata": row["metadata"],
+                    "similarity_score": max(0.0, min(1.0, float(row["similarity"]))),
+                    "page": row["metadata"].get("page", 0),
+                    "heading": row["metadata"].get("heading", "Content"),
+                    "source": row["metadata"].get("source", "Unknown"),
+                    "source_file": row["metadata"].get("source_file", "Unknown"),
+                } for row in rows]
             raw_results = self.vector_store.similarity_search_with_score(query, k=fetch_k)
 
             # --- Page diversity filter ---
@@ -401,6 +439,8 @@ class DocumentProcessor:
             
         except Exception as e:
             logger.error("Document search failed: %s", e)
+            if self.persistent_store:
+                raise
             return []
     def search_bm25(self, query: str, k: int = 5) -> List[Dict[str, Any]]:
         """
@@ -490,8 +530,20 @@ class DocumentProcessor:
             **self.processing_stats,
             'embedding_calls_made': self.embedding_call_count,
             'llm_calls_made':       self.embedding_call_count,  # backward compat alias
-            'vector_store_initialized': self.vector_store is not None,
+            'vector_store_initialized': bool(self.documents) if self.persistent_store else self.vector_store is not None,
         }
+
+    def restore_documents(self, chunks: List[Dict[str, Any]], document_count: int):
+        """Rebuild the keyword index from stored chunks without re-embedding."""
+        self.documents = [Document(page_content=c["content"], metadata=c["metadata"]) for c in chunks]
+        self.bm25_corpus = [c.page_content for c in self.documents]
+        self.bm25_index = (BM25Okapi([_tokenize_bm25(t) for t in self.bm25_corpus])
+                           if self.bm25_corpus else None)
+        self.processing_stats.update(total_documents=document_count, total_chunks=len(chunks),
+                                     vector_store_size=len(chunks),
+                                     total_tokens_estimated=sum(len(t.split()) for t in self.bm25_corpus))
+        if chunks:
+            self.document_topic = self._derive_document_topic(" ".join(self.bm25_corpus[:3])[:1500])
 
     def _derive_document_topic(self, sample_text: str) -> str:
         """Extract a one-line topic from the first few chunks. No LLM call —

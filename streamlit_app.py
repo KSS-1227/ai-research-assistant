@@ -894,6 +894,58 @@ def render_header():
             st.rerun()
 
 
+def render_saved_collections():
+    """Open or delete the signed-in user's persisted collections."""
+    try:
+        response = requests.get(f"{API_BASE_URL}/collections", headers=_auth_headers(), timeout=15)
+        response.raise_for_status()
+        data = response.json()
+    except requests.RequestException:
+        st.caption("Saved collections are temporarily unavailable.")
+        return
+    if not data.get("enabled"):
+        return
+    with st.expander("Saved collections"):
+        collections = data.get("collections", [])
+        if not collections:
+            st.caption("No saved collections yet. Process a document to save it.")
+            return
+        labels = {c["id"]: f"{c['created_at'][:10]} · {c['id'][:8]}" for c in collections}
+        selected = st.selectbox("Collection", list(labels), format_func=labels.get)
+        if st.button("Open collection", use_container_width=True):
+            try:
+                response = requests.post(f"{API_BASE_URL}/collections/{selected}/resume",
+                                         headers=_auth_headers(), timeout=API_TIMEOUT)
+                response.raise_for_status()
+                result = response.json()
+                st.session_state.api_session_id = result["session_id"]
+                st.session_state.vector_store_ready = result["vector_store_ready"]
+                st.session_state.documents_info = {"count": len(result["files"]),
+                    "files": result["files"], "size_mb": result["size_mb"]}
+                st.session_state.last_answer = None
+                st.session_state.active_tab = 2 if result["vector_store_ready"] else 0
+            except requests.RequestException:
+                st.error("Could not open this collection.")
+            else:
+                st.rerun()
+        confirmed = st.checkbox("Confirm permanent deletion", key=f"delete_confirm_{selected}")
+        if st.button("Delete collection", disabled=not confirmed, use_container_width=True):
+            try:
+                response = requests.delete(f"{API_BASE_URL}/collections/{selected}",
+                                           headers=_auth_headers(), timeout=15)
+                response.raise_for_status()
+                if st.session_state.api_session_id == selected:
+                    st.session_state.api_session_id = None
+                    st.session_state.vector_store_ready = False
+                    st.session_state.documents_info = {}
+                    st.session_state.last_answer = None
+                    st.session_state.active_tab = 0
+            except requests.RequestException:
+                st.error("Could not delete this collection.")
+            else:
+                st.rerun()
+
+
 def render_sidebar():
     with st.sidebar:
         # ── User info + logout ──
@@ -919,6 +971,7 @@ def render_sidebar():
         else:
             st.info("No active session. Upload documents to start.")
 
+        render_saved_collections()
         st.divider()
         st.header("📊 System Stats")
         status = get_system_status()
@@ -985,9 +1038,9 @@ def render_process_tab():
     st.markdown("""
     This step will:
     1. Extract text from your documents
-    2. Split into chunks (1000 chars, 200 overlap)
+    2. Split text into overlapping chunks
     3. Generate Google embeddings
-    4. Build FAISS vector index
+    4. Index the chunks in the configured vector store
     """)
 
     if st.button("🔨 Process Documents", type="primary", use_container_width=True):

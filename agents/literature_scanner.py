@@ -243,7 +243,8 @@ class LiteratureScanner(BaseAgent):
         # ── Primary path: FAISS vector store ─────────────────────────
         if use_vector_store and hasattr(input_data.get("coordinator"), "document_processor"):
             coordinator = input_data["coordinator"]
-            if coordinator.document_processor.vector_store:
+            if (coordinator.document_processor.vector_store
+                    or coordinator.document_processor.persistent_store):
                 return self._search_via_vector_store(
                     query, coordinator, effective_k, dynamic_k
                 )

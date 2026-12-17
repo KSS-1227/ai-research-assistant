@@ -600,6 +600,7 @@ Copy `env_template.txt` to `.env` and fill in the values below. The template fil
 | `SUPABASE_URL` | For auth | Your Supabase project URL |
 | `SUPABASE_ANON_KEY` | For auth | Public anon key — safe for frontend use |
 | `SUPABASE_SERVICE_KEY` | For history and OAuth PKCE | Service role key — **server-side only**, never in UI |
+| `VECTOR_STORE_BACKEND` | No | `faiss` for local memory storage (default), or `pgvector` for Supabase persistence |
 | `OAUTH_STATE_API_KEY` | For Google OAuth | Shared secret between the API and UI, used to protect short-lived PKCE state storage |
 | `API_BASE_URL` | No | FastAPI base URL (default: `http://localhost:8000`) |
 | `API_HOST` | No | FastAPI bind host (default: `0.0.0.0`) |
@@ -643,6 +644,16 @@ The root [render.yaml](render.yaml) Blueprint defines two web services: a FastAP
 The Blueprint uses Render's free web service plan for a no-cost demo. Free services can sleep when idle, and this app keeps uploaded files, indexes, and sessions in memory, so a restart, sleep cycle, or redeploy clears the current research session. Keep one API instance because sessions are held in process memory.
 
 ---
+
+## Persistent vectors with Supabase pgvector
+
+The API supports a persistent `pgvector` backend. It stores document chunks, metadata and 768-dimensional Google embeddings in Supabase. Retrieval is scoped to the authenticated user's collection. BM25 is rebuilt from saved text when a collection is opened.
+
+1. In your Supabase project, run [supabase/pgvector.sql](supabase/pgvector.sql) in the SQL Editor. It creates the tables, index and private RPC functions. The script expects the `vector` extension in the `extensions` schema.
+2. Set `VECTOR_STORE_BACKEND=pgvector` on the FastAPI service, alongside `SUPABASE_URL`, `SUPABASE_SERVICE_KEY` and `GEMINI_API_KEY`. The Render Blueprint enables pgvector for the API. For local use, set it in `.env` after running the SQL.
+3. Deploy the API and UI. Upload and process a document. Open **Saved collections** in the sidebar to reopen it after a session ends or the API restarts. Deleting a collection permanently removes its stored chunks.
+
+Existing in-memory FAISS indexes are not migrated automatically. Upload and process those documents again to save them in pgvector. The configured embedding model and dimension must match when reopening a collection. If you change models, reindex the documents. Keep the service role key on the API only.
 
 ## Supabase Setup
 

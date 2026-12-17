@@ -23,6 +23,9 @@ OAUTH_REDIRECT_URL=http://localhost:8501/
 # Service role key — ONLY used server-side in fastapi_app.py, NEVER in Streamlit
 SUPABASE_SERVICE_KEY=your-supabase-service-role-key-here
 
+# Use pgvector after running supabase/pgvector.sql. Use faiss for in-memory storage.
+VECTOR_STORE_BACKEND=faiss
+
 # Shared secret protecting the API's pre-auth OAuth PKCE state endpoints.
 # Use the same randomly generated value in the API and Streamlit UI deployments.
 OAUTH_STATE_API_KEY=generate-a-long-random-secret

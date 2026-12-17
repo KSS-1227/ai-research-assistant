@@ -53,6 +53,8 @@ except ImportError:
 
 from core.coordinator import ResearchCoordinator
 from oauth_pkce_store import OAuthPKCEStateError, OAuthPKCEStateStore, SupabaseOAuthPKCERepository
+from core.pgvector_store import PgvectorStore
+from config.settings import SystemConfig
 
 
 def make_llm_call_fn(coordinator):
@@ -116,6 +118,14 @@ OAUTH_STATE_API_KEY = os.getenv("OAUTH_STATE_API_KEY", "")
 oauth_pkce_store = (
     OAuthPKCEStateStore(SupabaseOAuthPKCERepository(supabase)) if supabase else None
 )
+
+VECTOR_STORE_BACKEND = os.getenv("VECTOR_STORE_BACKEND", "faiss").lower()
+if VECTOR_STORE_BACKEND not in {"faiss", "pgvector"}:
+    raise RuntimeError("VECTOR_STORE_BACKEND must be faiss or pgvector")
+if VECTOR_STORE_BACKEND == "pgvector" and supabase is None:
+    raise RuntimeError("pgvector requires SUPABASE_URL and SUPABASE_SERVICE_KEY")
+pgvector_store = (PgvectorStore(supabase, SystemConfig.DOCUMENT_CONFIG["embedding_model"])
+                  if VECTOR_STORE_BACKEND == "pgvector" else None)
 
 security = HTTPBearer(auto_error=False)
 
@@ -253,7 +263,10 @@ class SessionState:
         self.owner_user_id = owner_user_id
         self.created_at = datetime.now()
         self.last_accessed = datetime.now()
-        self.coordinator = ResearchCoordinator(api_key)
+        self.coordinator = ResearchCoordinator(
+            api_key, persistent_store=pgvector_store, collection_id=session_id,
+            owner_id=owner_user_id,
+        )
         self.documents_uploaded = 0
         self.documents_processed = 0
         self.questions_asked = 0
@@ -306,6 +319,8 @@ class SessionManager:
         return session
 
     def get_session(self, session_id: str, owner_user_id: Optional[str] = None) -> SessionState:
+        if session_id not in self.sessions and pgvector_store and owner_user_id:
+            return self.resume_collection(session_id, owner_user_id)
         if session_id not in self.sessions:
             raise HTTPException(
                 status_code=404,
@@ -315,6 +330,27 @@ class SessionManager:
         if owner_user_id is not None and session.owner_user_id != owner_user_id:
             raise HTTPException(status_code=404, detail="Session not found or expired")
         session.update_access_time()
+        return session
+
+    def resume_collection(self, collection_id: str, owner_id: str) -> SessionState:
+        if pgvector_store is None:
+            raise HTTPException(status_code=503, detail="Persistent storage is not enabled")
+        loaded = pgvector_store.load_collection(collection_id, owner_id)
+        if loaded is None:
+            raise HTTPException(status_code=404, detail="Saved collection not found")
+        documents, chunks = loaded
+        if collection_id in self.sessions:
+            return self.get_session(collection_id, owner_id)
+        session = SessionState(collection_id, self.api_key, owner_id)
+        for doc in documents:
+            session.uploaded_files[doc["id"]] = DocumentInfo(
+                document_id=doc["id"], filename=doc["filename"],
+                uploaded_at=doc["created_at"], size_kb=doc["size_kb"],
+            )
+        session.coordinator.document_processor.restore_documents(chunks, len(documents))
+        session.documents_uploaded = session.documents_processed = len(documents)
+        session.vector_store_ready = bool(chunks)
+        self.sessions[collection_id] = session
         return session
 
     def delete_session(self, session_id: str, owner_user_id: Optional[str] = None) -> bool:
@@ -454,6 +490,33 @@ async def health_check() -> HealthResponse:
         timestamp=datetime.now().isoformat(),
         api_ready=session_manager is not None,
     )
+
+
+@app.get("/collections", tags=["Documents"])
+async def list_collections(current_user: Any = Depends(get_current_user)):
+    if pgvector_store is None:
+        return {"enabled": False, "collections": []}
+    return {"enabled": True, "collections": pgvector_store.list_collections(str(current_user.id))}
+
+
+@app.post("/collections/{collection_id}/resume", tags=["Documents"])
+async def resume_collection(collection_id: str, current_user: Any = Depends(get_current_user),
+                            sm: SessionManager = Depends(get_session_manager)):
+    session = sm.resume_collection(collection_id, str(current_user.id))
+    return {"session_id": session.session_id, "vector_store_ready": session.vector_store_ready,
+            "files": [d.filename for d in session.uploaded_files.values()],
+            "size_mb": sum(d.size_kb for d in session.uploaded_files.values()) / 1024}
+
+
+@app.delete("/collections/{collection_id}", tags=["Documents"])
+async def delete_collection(collection_id: str, current_user: Any = Depends(get_current_user),
+                            sm: SessionManager = Depends(get_session_manager)):
+    if pgvector_store is None:
+        raise HTTPException(status_code=503, detail="Persistent storage is not enabled")
+    if not pgvector_store.delete_collection(collection_id, str(current_user.id)):
+        raise HTTPException(status_code=404, detail="Saved collection not found")
+    sm.delete_session(collection_id, str(current_user.id))
+    return {"message": "Saved collection deleted"}
 
 
 @app.post("/oauth/pkce/start", status_code=204, tags=["Authentication"])
@@ -670,8 +733,11 @@ async def process_documents(
     current_user: Any = Depends(get_current_user),
     sm: SessionManager = Depends(get_session_manager),
 ) -> ProcessResponse:
-    """Process uploaded documents and build FAISS vector index."""
+    """Process uploaded documents and index them in the configured vector store."""
     session = sm.get_session(req.session_id, str(current_user.id))
+
+    if session.vector_store_ready:
+        raise HTTPException(status_code=409, detail="This collection is already indexed")
 
     if session.documents_uploaded == 0:
         raise HTTPException(
@@ -688,6 +754,9 @@ async def process_documents(
     start_time = datetime.now()
 
     try:
+        if pgvector_store:
+            pgvector_store.ensure_collection(session.session_id, str(current_user.id))
+            session.coordinator.document_processor.reset_processor()
         docs_processed = 0
         for filename in os.listdir(session.temp_dir):
             file_path = os.path.join(session.temp_dir, filename)
@@ -695,7 +764,14 @@ async def process_documents(
                 continue
 
            # ✅ Using actual coordinator method: process_document()
-            result = session.coordinator.process_document(file_path)
+            info = next((d for d in session.uploaded_files.values() if d.filename == filename), None)
+            if info is None:
+                continue
+            result = session.coordinator.process_document(
+                file_path, original_filename=filename, document_id=info.document_id, size_kb=info.size_kb
+            )
+            if not result.get("success"):
+                raise RuntimeError("Document processing failed")
             docs_processed += 1
             logger.info(f"Processed: {filename} → {result}")
 
@@ -712,6 +788,10 @@ async def process_documents(
             except Exception:
                 pass  # binary files (PDFs) can't be read as text directly — skip
 
+        if not docs_processed:
+            raise RuntimeError("No documents were processed")
+        if pgvector_store:
+            pgvector_store.mark_ready(session.session_id, str(current_user.id))
         session.documents_processed = docs_processed
         session.vector_store_ready = True
         sm.stats["total_documents_processed"] += docs_processed
@@ -741,6 +821,11 @@ async def process_documents(
         raise
     except Exception as e:
         logger.error(f"Processing failed: {e}", exc_info=True)
+        if pgvector_store and not session.vector_store_ready:
+            try:
+                pgvector_store.delete_collection(session.session_id, str(current_user.id))
+            except Exception:
+                logger.warning("Could not remove incomplete collection", exc_info=True)
         raise HTTPException(status_code=500, detail=f"Processing failed: {str(e)}")
 
 
@@ -1051,8 +1136,26 @@ async def delete_document(
         )
 
     filename = session.uploaded_files[document_id].filename
+    if pgvector_store and session.vector_store_ready:
+        if not pgvector_store.delete_document(session_id, str(current_user.id), document_id):
+            raise HTTPException(status_code=404, detail="Stored document not found")
+        loaded = pgvector_store.load_collection(session_id, str(current_user.id))
+        if loaded is None:
+            raise HTTPException(status_code=404, detail="Saved collection not found")
+        documents, chunks = loaded
+        session.coordinator.document_processor.document_topic = "unknown topic"
+        session.coordinator.document_processor.restore_documents(chunks, len(documents))
     del session.uploaded_files[document_id]
     session.documents_uploaded = len(session.uploaded_files)
+
+    if pgvector_store:
+        if session.temp_dir:
+            path = os.path.join(session.temp_dir, filename)
+            if os.path.isfile(path):
+                os.unlink(path)
+        session.documents_processed = session.documents_uploaded if session.vector_store_ready else 0
+        session.vector_store_ready = bool(session.documents_processed)
+        return {"message": f"Document '{filename}' deleted."}
 
     # Reset vector store so stale chunks from deleted doc are cleared
     session.coordinator.document_processor.reset_processor()
