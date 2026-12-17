@@ -18,6 +18,7 @@ from typing import List, Dict, Optional, Any
 from google import genai
 from google.genai import types as genai_types
 from config.settings import SystemConfig
+from core.prompts import build_system_instruction
 
 logger = logging.getLogger(__name__)
 
@@ -145,7 +146,7 @@ class LLMInterface:
         ]
 
         config = genai_types.GenerateContentConfig(
-            system_instruction="\n\n".join(system_parts) if system_parts else None,
+            system_instruction=build_system_instruction(system_parts),
             temperature=0.2,
             max_output_tokens=max_tokens or SystemConfig.SYNTHESIS_CONFIG["max_tokens"],
             response_mime_type="application/json" if json_mode else "text/plain",

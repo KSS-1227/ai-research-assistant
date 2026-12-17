@@ -40,6 +40,7 @@ from langchain_core.documents import Document
 
 # Import our Google embeddings
 from core.google_embeddings import GoogleEmbeddings
+from core.prompt_guard import detect_prompt_injection, SuspiciousDocumentError
 
 # ---------------------------------------------------------------------------
 # Upload validation constants
@@ -119,6 +120,13 @@ class DocumentProcessor:
             
             # Load documents (no LLM calls here)
             raw_docs = loader.load()
+
+            # Screen extracted PDF text before splitting, embedding or storing it.
+            # Joining pages also catches phrases split across a page boundary.
+            if file_type == '.pdf' and detect_prompt_injection(
+                "\n".join(doc.page_content for doc in raw_docs)
+            ):
+                raise SuspiciousDocumentError("PDF rejected by prompt-injection screening.")
             
             # Split documents into chunks (no LLM calls here)
             from config.settings import SystemConfig
@@ -227,6 +235,14 @@ class DocumentProcessor:
                 'llm_calls_made': self.llm_call_count
             }
             
+        except SuspiciousDocumentError:
+            return {
+                'success': False,
+                'error_code': 'suspicious_document',
+                'error': 'PDF rejected by prompt-injection screening.',
+                'document_path': file_path,
+                'file_type': file_type,
+            }
         except Exception as e:
             return {
                 'success': False,

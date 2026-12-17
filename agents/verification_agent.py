@@ -29,7 +29,6 @@ somewhere with headroom for that (paid tier, self-hosted, or local dev).
 
 from __future__ import annotations
 
-import re
 import logging
 from dataclasses import dataclass, field
 from typing import Any, Dict, List
@@ -38,23 +37,19 @@ import numpy as np
 
 from agents.base_agent import BaseAgent
 from core.models import Paper, ResearchSynthesis
+from core.citation_validation import CLAIM_FIELDS, CITATION_PATTERN, citation_numbers, validate_citations
+
+try:
+    import logfire
+except ImportError:
+    logfire = None
 
 logger = logging.getLogger(__name__)
 
-CITATION_PATTERN = re.compile(r"\[Paper (\d+)\]")
 
 # Fields worth checking. research_gaps / recommended_papers are
 # intentionally excluded -- they're not "claims about a source", they're
 # meta-commentary or plain titles, so grounding doesn't apply to them.
-CLAIM_FIELDS = [
-    "key_findings",
-    "methodology_insights",
-    "technical_contributions",
-    "comparative_analysis",
-    "practical_implications",
-    "limitations",
-    "performance_metrics",
-]
 
 
 @dataclass
@@ -72,6 +67,7 @@ class VerificationReport:
     grounding_score: float = 1.0
     unsupported_claims: List[UnsupportedClaim] = field(default_factory=list)
     total_claims_checked: int = 0
+    missing_citation_count: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -88,6 +84,7 @@ class VerificationReport:
                 for c in self.unsupported_claims
             ],
             "total_claims_checked": self.total_claims_checked,
+            "missing_citation_count": self.missing_citation_count,
         }
 
 
@@ -127,20 +124,22 @@ class VerificationAgent(BaseAgent):
         # same order -- so N -> papers[N-1] holds for every valid N.
         valid_range = set(citation_map.keys())
 
-        invalid_citations: List[int] = []
+        citation_check = validate_citations(synthesis, citation_map)
+        logger.info("Citation validation | valid=%s invalid=%d missing=%d cited=%d",
+                    citation_check.valid, len(citation_check.invalid_citations),
+                    citation_check.missing_citation_count, citation_check.cited_claim_count)
+        if logfire is not None:
+            logfire.info("citation_validation", valid=citation_check.valid,
+                         invalid_count=len(citation_check.invalid_citations),
+                         missing_count=citation_check.missing_citation_count,
+                         cited_claim_count=citation_check.cited_claim_count)
         claims: List[tuple] = []  # (field_name, cleaned_text, paper_num)
 
         for field_name in CLAIM_FIELDS:
             for item in getattr(synthesis, field_name, []) or []:
-                match = CITATION_PATTERN.search(item)
-                if not match:
-                    continue  # uncited claim -- nothing to verify against
-                n = int(match.group(1))
-                if n not in valid_range:
-                    invalid_citations.append(n)
-                    continue
                 cleaned = CITATION_PATTERN.sub("", item).strip()
-                claims.append((field_name, cleaned, n))
+                for n in set(citation_numbers(item)) & valid_range:
+                    claims.append((field_name, cleaned, n))
 
         unsupported: List[UnsupportedClaim] = []
         similarities: List[float] = []
@@ -167,11 +166,12 @@ class VerificationAgent(BaseAgent):
                     )
 
         report = VerificationReport(
-            citations_valid=len(invalid_citations) == 0,
-            invalid_citations=sorted(set(invalid_citations)),
+            citations_valid=citation_check.valid,
+            invalid_citations=citation_check.invalid_citations,
             grounding_score=float(np.mean(similarities)) if similarities else 1.0,
             unsupported_claims=unsupported,
             total_claims_checked=len(claims),
+            missing_citation_count=citation_check.missing_citation_count,
         )
 
         logger.info(
@@ -180,6 +180,10 @@ class VerificationAgent(BaseAgent):
             report.total_claims_checked, len(report.invalid_citations),
             len(report.unsupported_claims), report.grounding_score,
         )
+        if logfire is not None:
+            logfire.info("citation_grounding", checked_count=report.total_claims_checked,
+                         low_similarity_count=len(report.unsupported_claims),
+                         grounding_score=report.grounding_score)
 
         return {"success": True, "verification": report}
 

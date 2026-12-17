@@ -10,7 +10,6 @@ Endpoints:
   GET    /status                - System statistics and session info
   DELETE /reset                 - Clear session and vector index  DELETE /reset                 - Clear session and vector index
 """
-import re
 import os
 import logging
 import uuid
@@ -29,6 +28,7 @@ from typing import List, Dict, Optional, Any
 from datetime import datetime, timedelta
 from pathlib import Path
 import tempfile
+from core.prompt_guard import detect_prompt_injection
 from core.coordinator import ResearchCoordinator
 from agents.orchestrator import smart_rag_answer
 from contextlib import asynccontextmanager
@@ -232,26 +232,6 @@ MAX_FILES_PER_UPLOAD = 10
 ALLOWED_ORIGINS = os.getenv("ALLOWED_ORIGINS", "http://localhost:8501,https://reasearchassistant.streamlit.app").split(",")
 
 # ── Guardrails ────────────────────────────────────────────────────────────
-
-PROMPT_INJECTION_PATTERNS = [
-    r"ignore (all )?(previous|above|prior) instructions",
-    r"disregard (all )?(previous|above|prior)",
-    r"new instructions?:",
-    r"system prompt:",
-    r"you are now",
-    r"forget (everything|all) (above|before)",
-    r"act as if",
-    r"override your instructions",
-]
-
-def detect_prompt_injection(text: str) -> List[str]:
-    """Scan text for potential prompt injection patterns. Returns list of matches found."""
-    findings = []
-    for pattern in PROMPT_INJECTION_PATTERNS:
-        if re.search(pattern, text, re.IGNORECASE):
-            findings.append(pattern)
-    return findings
-
 
 # ── Session Management ────────────────────────────────────────────────────
 
@@ -770,23 +750,19 @@ async def process_documents(
             result = session.coordinator.process_document(
                 file_path, original_filename=filename, document_id=info.document_id, size_kb=info.size_kb
             )
+            if result.get("error_code") == "suspicious_document":
+                if pgvector_store and not session.vector_store_ready:
+                    try:
+                        pgvector_store.delete_collection(session.session_id, str(current_user.id))
+                    except Exception:
+                        logger.warning("Could not remove incomplete collection", exc_info=True)
+                session.coordinator.document_processor.reset_processor()
+                logger.warning("PDF rejected by prompt-injection screening")
+                raise HTTPException(status_code=422, detail="PDF rejected by prompt-injection screening.")
             if not result.get("success"):
                 raise RuntimeError("Document processing failed")
             docs_processed += 1
             logger.info(f"Processed: {filename} → {result}")
-
-            # Guardrail: check for prompt injection patterns
-            try:
-                with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
-                    content_sample = f.read(5000)  # check first 5000 chars
-                injection_findings = detect_prompt_injection(content_sample)
-                if injection_findings:
-                    logger.warning(
-                        f"⚠️ Potential prompt injection in '{filename}': "
-                        f"{len(injection_findings)} pattern(s) matched"
-                    )
-            except Exception:
-                pass  # binary files (PDFs) can't be read as text directly — skip
 
         if not docs_processed:
             raise RuntimeError("No documents were processed")
